@@ -31,13 +31,23 @@ export function highwayRegex(classes, includeLinks = true) {
   return `^(${all.join('|')})$`;
 }
 
-/** One Overpass query per tile. `skel geom` = node refs + coordinates, no tags (smallest payload). */
-export function buildQuery([s, w, n, e], regex, timeout = 180) {
+/**
+ * One Overpass query per tile. `skel geom` = node refs + coordinates, no tags (smallest payload).
+ * With `withTags`, roundabouts and one-way roads are printed with their tags (`body`), because
+ * intersection grouping needs `junction=roundabout` and `oneway=*`; everything else stays `skel`.
+ */
+export function buildQuery([s, w, n, e], regex, { timeout = 180, withTags = false } = {}) {
   const f = (v) => +v.toFixed(6);
-  return (
-    `[out:json][timeout:${timeout}];` +
+  const sel =
     `way["highway"~"${regex}"]["area"!="yes"]["access"!~"^(private|no)$"]` +
-    `(${f(s)},${f(w)},${f(n)},${f(e)});out skel geom qt;`
+    `(${f(s)},${f(w)},${f(n)},${f(e)})`;
+  if (!withTags) return `[out:json][timeout:${timeout}];${sel};out skel geom qt;`;
+  return (
+    `[out:json][timeout:${timeout}];${sel}->.a;` +
+    'way.a["junction"~"^(roundabout|circular)$"]->.r;' +
+    'way.a["oneway"~"^(yes|true|1|-1)$"]->.o;' +
+    '(.r;.o;)->.t;(.a;- .t;)->.s;' +
+    '.s out skel geom qt;.t out body geom qt;'
   );
 }
 
@@ -85,27 +95,61 @@ class F64Buf {
   view() { return this.a.slice(0, this.n); }
 }
 
+const IN = 1, OUT = 2; // traffic direction of an edge relative to the node (0 = two-way)
+const D2R = Math.PI / 180;
+
+function flatBearing(lat1, lng1, lat2, lng2) {
+  return Math.atan2((lng2 - lng1) * Math.cos(lat1 * D2R), lat2 - lat1) / D2R;
+}
+function angleDiff(a, b) {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+/**
+ * A degree-3 node where a two-way road splits into a pair of one-way carriageways
+ * (start/end of a divided road). Not a junction: the two one-way branches carry traffic
+ * in opposite directions (one in, one out) and leave the node at a narrow angle.
+ * A side road meeting a one-way street also has one IN + one OUT edge, but those point
+ * in opposite directions (~180°), so it is still counted.
+ */
+function isCarriagewaySplit(edges) {
+  if (!edges || edges.length !== 3 || edges.some((e) => e.rb)) return false;
+  for (let a = 0; a < 3; a++) {
+    for (let b = a + 1; b < 3; b++) {
+      const A = edges[a], B = edges[b], C = edges[3 - a - b];
+      if (A.flow && B.flow && A.flow !== B.flow && !C.flow && angleDiff(A.brg, B.brg) < 60) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Streams Overpass `elements` in (tile by tile) and builds:
  *  - segments: every road segment whose midpoint is in the region, plus cumulative length
- *  - intersections: nodes whose graph degree ≥ 3 (T-junctions, crossroads, roundabout exits)
+ *  - intersections: grouped road junctions → [lat, lng, radius] triplets
  *
- * Degree trick: each occurrence of a node in a way contributes one edge per neighbour
- * (2 in the middle of a way, 1 at an end). Two ways joined end-to-end → degree 2 (just a
- * continuation, NOT an intersection). A road ending on another road → 3. Crossroads → 4.
+ * Junction = node with graph degree ≥ 3 (each occurrence of a node in a way adds one edge
+ * per neighbour: 2 mid-way, 1 at an end). Two ways joined end-to-end → degree 2 → not a
+ * junction. Then, so that one real-world intersection = one pin:
+ *  1. carriageway split points are dropped (see isCarriagewaySplit)
+ *  2. every node of a roundabout is merged into one cluster (all its exits = one intersection)
+ *  3. junctions connected by a road piece ≤ mergeMeters long are merged (the 2–4 nodes where
+ *     a divided road crosses another road), as long as the cluster stays ≤ 4 × mergeMeters wide
  * Ways are de-duplicated by id because a way crossing a tile border comes back twice.
  */
 export class OsmAccumulator {
-  constructor(regionSet, { wantSegments = true, wantIntersections = false } = {}) {
+  constructor(regionSet, {
+    wantSegments = true, wantIntersections = false,
+    mergeMeters = 50, groupRoundabouts = true, maxRoundaboutMeters = 300,
+  } = {}) {
+    Object.assign(this, { wantSegments, wantIntersections, mergeMeters, groupRoundabouts, maxRoundaboutMeters });
     this.rs = regionSet;
-    this.wantSegments = wantSegments;
-    this.wantIntersections = wantIntersections;
     this.seenWays = new Set();
     this.degree = new Map();
-    this.interSeen = new Set();
+    this.ways = [];
     this.segs = new F64Buf();
     this.cum = new F64Buf();
-    this.inters = new F64Buf();
     this.total = 0;
     this.wayCount = 0;
   }
@@ -119,38 +163,43 @@ export class OsmAccumulator {
       if (el.type !== 'way' || this.seenWays.has(el.id)) continue;
       this.seenWays.add(el.id);
       this.wayCount++;
-      const ids = el.nodes;
-      const geom = el.geometry;
-      const len = geom ? geom.length : ids ? ids.length : 0;
-      let pLat = NaN, pLng = NaN;
+
+      // Collect valid points (OSM id or, failing that, the 7-decimal coordinate as identity).
+      const refs = el.nodes, geom = el.geometry;
+      const len = geom ? geom.length : refs ? refs.length : 0;
+      const ids = [], lat = [], lng = [];
       for (let i = 0; i < len; i++) {
-        let lat, lng;
-        if (geom && geom[i]) { lat = geom[i].lat; lng = geom[i].lon; }
-        else if (nodeMap && ids) { const nd = nodeMap.get(ids[i]); if (nd) { lat = nd.lat; lng = nd.lon; } }
-        if (lat === undefined) { pLat = NaN; continue; }
+        let la, lo;
+        if (geom && geom[i]) { la = geom[i].lat; lo = geom[i].lon; }
+        else if (nodeMap && refs) { const nd = nodeMap.get(refs[i]); if (nd) { la = nd.lat; lo = nd.lon; } }
+        if (la === undefined) continue;
+        ids.push(refs && refs.length === len ? refs[i] : `${la.toFixed(7)},${lo.toFixed(7)}`);
+        lat.push(la);
+        lng.push(lo);
+      }
+      const n = ids.length;
 
-        if (this.wantIntersections) {
-          // Node identity: OSM id when present, otherwise the 7-decimal coordinate.
-          const id = ids ? ids[i] : `${lat.toFixed(7)},${lng.toFixed(7)}`;
-          const d = (this.degree.get(id) || 0) + (i > 0 ? 1 : 0) + (i < len - 1 ? 1 : 0);
-          this.degree.set(id, d);
-          if (d >= 3 && !this.interSeen.has(id)) {
-            this.interSeen.add(id);
-            if (this.rs.contains(lat, lng)) { this.inters.push(lat); this.inters.push(lng); }
+      if (this.wantSegments) {
+        for (let i = 1; i < n; i++) {
+          if (Math.abs(lng[i] - lng[i - 1]) >= 180) continue;
+          if (!this.rs.contains((lat[i] + lat[i - 1]) / 2, (lng[i] + lng[i - 1]) / 2)) continue;
+          const l = fastDistance(lat[i - 1], lng[i - 1], lat[i], lng[i]);
+          if (l > 0) {
+            this.segs.push(lat[i - 1]); this.segs.push(lng[i - 1]); this.segs.push(lat[i]); this.segs.push(lng[i]);
+            this.cum.push((this.total += l));
           }
         }
+      }
 
-        if (this.wantSegments && i > 0 && pLat === pLat && Math.abs(lng - pLng) < 180) {
-          const mLat = (lat + pLat) / 2, mLng = (lng + pLng) / 2;
-          if (this.rs.contains(mLat, mLng)) {
-            const l = fastDistance(pLat, pLng, lat, lng);
-            if (l > 0) {
-              this.segs.push(pLat); this.segs.push(pLng); this.segs.push(lat); this.segs.push(lng);
-              this.cum.push((this.total += l));
-            }
-          }
+      if (this.wantIntersections && n > 1) {
+        const tags = el.tags || {};
+        const rb = /^(roundabout|circular)$/.test(tags.junction || '');
+        const o = tags.oneway;
+        const ow = o === '-1' ? -1 : o === 'yes' || o === 'true' || o === '1' || rb ? 1 : 0;
+        for (let i = 0; i < n; i++) {
+          this.degree.set(ids[i], (this.degree.get(ids[i]) || 0) + (i > 0 ? 1 : 0) + (i < n - 1 ? 1 : 0));
         }
-        pLat = lat; pLng = lng;
+        this.ways.push({ ids, lat, lng, ow, rb });
       }
     }
   }
@@ -158,17 +207,125 @@ export class OsmAccumulator {
   finish() {
     const segments = this.segs.view();
     const cum = this.cum.view();
-    const intersections = this.inters.view();
+    const inter = this.wantIntersections ? this._intersections() : { list: new Float64Array(0), stats: {} };
     return {
       segments,
       cum,
-      intersections,
+      intersections: inter.list,
       stats: {
         ways: this.wayCount,
         segments: segments.length / 4,
         roadKm: this.total / 1000,
-        intersections: intersections.length / 2,
+        ...inter.stats,
       },
     };
+  }
+
+  _intersections() {
+    const deg = this.degree;
+
+    // 1) Incident edges of degree-3 nodes → find carriageway splits.
+    const edges3 = new Map();
+    for (const w of this.ways) {
+      const n = w.ids.length;
+      for (let i = 0; i < n; i++) {
+        const id = w.ids[i];
+        if (deg.get(id) !== 3) continue;
+        let arr = edges3.get(id);
+        if (!arr) edges3.set(id, (arr = []));
+        const flowPrev = w.ow === 0 ? 0 : w.ow === 1 ? IN : OUT;
+        const flowNext = w.ow === 0 ? 0 : w.ow === 1 ? OUT : IN;
+        if (i > 0) arr.push({ brg: flatBearing(w.lat[i], w.lng[i], w.lat[i - 1], w.lng[i - 1]), flow: flowPrev, rb: w.rb });
+        if (i < n - 1) arr.push({ brg: flatBearing(w.lat[i], w.lng[i], w.lat[i + 1], w.lng[i + 1]), flow: flowNext, rb: w.rb });
+      }
+    }
+    const J = new Set();
+    let splits = 0;
+    for (const [id, d] of deg) {
+      if (d < 3) continue;
+      if (d === 3 && isCarriagewaySplit(edges3.get(id))) { splits++; continue; }
+      J.add(id);
+    }
+
+    // 2) Union-find over junction nodes (+ roundabout ring nodes).
+    const parent = new Map();
+    const info = new Map(); // root → { sLat, sLng, n, s, nn, w, e, j, rb }
+    let junctionNodes = 0;
+    const find = (x) => {
+      let r = x;
+      while (parent.get(r) !== r) r = parent.get(r);
+      while (parent.get(x) !== r) { const nx = parent.get(x); parent.set(x, r); x = nx; }
+      return r;
+    };
+    const add = (id, la, lo) => {
+      if (parent.has(id)) return;
+      parent.set(id, id);
+      const j = J.has(id) ? 1 : 0;
+      if (j && this.rs.contains(la, lo)) junctionNodes++;
+      info.set(id, { sLat: la, sLng: lo, n: 1, s: la, nn: la, w: lo, e: lo, j, rb: false });
+    };
+    const union = (a, b, cap) => {
+      let ra = find(a), rb = find(b);
+      if (ra === rb) return;
+      let A = info.get(ra), B = info.get(rb);
+      const s = Math.min(A.s, B.s), nn = Math.max(A.nn, B.nn), w = Math.min(A.w, B.w), e = Math.max(A.e, B.e);
+      if (cap && fastDistance(s, w, nn, e) > cap) return;
+      if (A.n < B.n) { [ra, rb] = [rb, ra]; [A, B] = [B, A]; }
+      parent.set(rb, ra);
+      Object.assign(A, { sLat: A.sLat + B.sLat, sLng: A.sLng + B.sLng, n: A.n + B.n, s, nn, w, e, j: A.j + B.j, rb: A.rb || B.rb });
+      info.delete(rb);
+    };
+
+    for (const w of this.ways) {
+      for (let i = 0; i < w.ids.length; i++) if (J.has(w.ids[i])) add(w.ids[i], w.lat[i], w.lng[i]);
+    }
+
+    // 3) Roundabouts → one cluster each (pieces of a split roundabout join through shared nodes).
+    if (this.groupRoundabouts) {
+      for (const w of this.ways) {
+        if (!w.rb) continue;
+        let s = 90, nn = -90, west = 180, e = -180;
+        for (let i = 0; i < w.ids.length; i++) {
+          s = Math.min(s, w.lat[i]); nn = Math.max(nn, w.lat[i]);
+          west = Math.min(west, w.lng[i]); e = Math.max(e, w.lng[i]);
+        }
+        if (fastDistance(s, west, nn, e) > this.maxRoundaboutMeters) continue; // huge rotary: treat as roads
+        for (let i = 0; i < w.ids.length; i++) {
+          add(w.ids[i], w.lat[i], w.lng[i]);
+          if (i > 0) union(w.ids[i - 1], w.ids[i], 0);
+        }
+        info.get(find(w.ids[0])).rb = true;
+      }
+    }
+
+    // 4) Divided roads / complex junctions: junctions linked by a short road piece.
+    const D = this.mergeMeters;
+    if (D > 0) {
+      const cap = 4 * D;
+      for (const w of this.ways) {
+        let last = null, dist = 0;
+        for (let i = 0; i < w.ids.length; i++) {
+          if (i > 0) dist += fastDistance(w.lat[i - 1], w.lng[i - 1], w.lat[i], w.lng[i]);
+          const id = w.ids[i];
+          if (!J.has(id)) continue;
+          if (last !== null && dist <= D) union(last, id, cap);
+          last = id;
+          dist = 0;
+        }
+      }
+    }
+
+    // 5) One intersection per cluster that contains at least one junction.
+    const out = new F64Buf();
+    let count = 0, roundabouts = 0;
+    for (const c of info.values()) {
+      if (!c.j) continue;
+      const la = c.sLat / c.n, lo = c.sLng / c.n;
+      if (!this.rs.contains(la, lo)) continue;
+      out.push(la); out.push(lo); out.push(fastDistance(c.s, c.w, c.nn, c.e) / 2);
+      count++;
+      if (c.rb) roundabouts++;
+    }
+    return { list: out.view(), stats: { junctionNodes, splitsIgnored: splits, intersections: count, roundabouts } };
   }
 }

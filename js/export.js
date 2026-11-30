@@ -16,7 +16,8 @@ export function pinToCoord(p, { pinPanoId = false } = {}) {
     heading: round(p.heading ?? 0, 6),
     pitch: 0,
     zoom: 0,
-    panoId: pinPanoId && p.panoId ? p.panoId : null,
+    // Older imagery must be pinned, otherwise GeoGuessr would load the current panorama.
+    panoId: (pinPanoId || p.locked) && p.panoId ? p.panoId : null,
     countryCode: null,
     stateCode: null,
     extra,
@@ -44,6 +45,7 @@ export function parseMapJSON(text) {
         panoId,
         panoDate: c.extra?.panoDate ?? null,
         official: panoId ? isOfficialPano(panoId) : true,
+        locked: Boolean(c.panoId),
         raw: c,
       };
     });

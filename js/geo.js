@@ -227,14 +227,18 @@ function clampI(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-/** Several regions (e.g. drawn shapes + imported country parts), weighted by area. */
+/**
+ * Include regions (drawn shapes, country parts…) weighted by area, minus exclude regions.
+ * A point is "in" the set when it is inside any include region and inside no exclude region.
+ */
 export class RegionSet {
-  constructor(regions) {
+  constructor(regions, excludes = []) {
     this.regions = regions.filter((r) => r.area > 0);
+    this.excludes = excludes.filter((r) => r.area > 0);
     this.cum = [];
     let acc = 0;
     for (const r of this.regions) this.cum.push((acc += r.area));
-    this.area = acc;
+    this.area = acc; // include area (exclusions not subtracted)
     let s = 90, n = -90, w = 180, e = -180;
     for (const r of this.regions) {
       s = Math.min(s, r.bbox.s); n = Math.max(n, r.bbox.n);
@@ -243,29 +247,53 @@ export class RegionSet {
     this.bbox = { s, w, n, e };
   }
 
-  static fromTransfer(list) {
-    return new RegionSet(list.map((rings) => new Region(rings)));
+  static fromTransfer({ inc, exc = [] }) {
+    return new RegionSet(inc.map((rings) => new Region(rings)), exc.map((rings) => new Region(rings)));
   }
 
   toTransfer() {
-    return this.regions.map((r) => r.rings);
+    return { inc: this.regions.map((r) => r.rings), exc: this.excludes.map((r) => r.rings) };
   }
 
-  contains(lat, lng) {
-    for (const r of this.regions) if (r.contains(lat, lng)) return true;
+  excluded(lat, lng) {
+    for (const r of this.excludes) if (r.contains(lat, lng)) return true;
     return false;
   }
 
-  randomPoint(rng = Math.random) {
-    if (!this.regions.length) return null;
-    const t = rng() * this.area;
-    let lo = 0, hi = this.cum.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (this.cum[mid] > t) hi = mid; else lo = mid + 1;
-    }
-    return this.regions[lo].randomPoint(rng);
+  contains(lat, lng) {
+    for (const r of this.regions) if (r.contains(lat, lng)) return !this.excluded(lat, lng);
+    return false;
   }
+
+  randomPoint(rng = Math.random, maxTries = 1000) {
+    if (!this.regions.length) return null;
+    for (let t = 0; t < maxTries; t++) {
+      const x = rng() * this.area;
+      let lo = 0, hi = this.cum.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (this.cum[mid] > x) hi = mid; else lo = mid + 1;
+      }
+      const p = this.regions[lo].randomPoint(rng);
+      if (p && !this.excluded(p.lat, p.lng)) return p;
+    }
+    return null;
+  }
+}
+
+/** Point reached by travelling `dist` metres from (lat,lng) on bearing `brg`. */
+export function destination(lat, lng, brg, dist) {
+  const d = dist / EARTH_R, t = brg * D2R, p1 = lat * D2R, l1 = lng * D2R;
+  const p2 = Math.asin(Math.sin(p1) * Math.cos(d) + Math.cos(p1) * Math.sin(d) * Math.cos(t));
+  const l2 = l1 + Math.atan2(Math.sin(t) * Math.sin(d) * Math.cos(p1), Math.cos(d) - Math.sin(p1) * Math.sin(p2));
+  return [p2 * R2D, ((l2 * R2D + 540) % 360) - 180];
+}
+
+/** Circle as a polygon ring [[lat,lng], ...] with `n` vertices. */
+export function circleRing(lat, lng, radiusM, n = 72) {
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(destination(lat, lng, (360 * i) / n, radiusM));
+  return out;
 }
 
 /* ------------------------------------------------------------ duplicate check */
@@ -412,6 +440,48 @@ export function geojsonPolygons(gj) {
   };
   visit(gj);
   return out;
+}
+
+/**
+ * GeoJSON → one entry per Feature: { name, kind, enabled, count, polys }.
+ * Keeps the properties this app writes on export (name/kind/enabled/count) so a saved
+ * region file loads back as it was; other files fall back to common name properties.
+ */
+export function geojsonFeatures(gj, fallbackName = 'Region') {
+  const feats = gj?.type === 'FeatureCollection' ? gj.features : gj?.type === 'Feature' ? [gj] : [{ geometry: gj, properties: {} }];
+  const out = [];
+  feats.forEach((f, i) => {
+    const polys = geojsonPolygons(f?.geometry);
+    if (!polys.length) return;
+    const p = f.properties || {};
+    out.push({
+      name: String(p.name ?? p.NAME ?? p.ADMIN ?? p.NAME_EN ?? (feats.length > 1 ? `${fallbackName} ${i + 1}` : fallbackName)),
+      kind: p.kind === 'exclude' ? 'exclude' : 'include',
+      enabled: p.enabled !== false,
+      count: Number.isFinite(p.count) ? p.count : null,
+      polys,
+    });
+  });
+  return out;
+}
+
+/** Regions → GeoJSON FeatureCollection (rings closed, [lng, lat] order). */
+export function regionsToGeoJSON(regions) {
+  return {
+    type: 'FeatureCollection',
+    features: regions.map((r) => ({
+      type: 'Feature',
+      properties: { name: r.name, kind: r.kind, enabled: r.enabled, count: r.count ?? null },
+      geometry: {
+        type: 'MultiPolygon',
+        coordinates: r.parts.map((rings) => rings.map((ring) => {
+          const c = ring.map(([lat, lng]) => [+lng.toFixed(6), +lat.toFixed(6)]);
+          if (c.length && (c[0][0] !== c[c.length - 1][0] || c[0][1] !== c[c.length - 1][1])) c.push(c[0]);
+          return c;
+        })),
+      },
+    })),
+  };
 }
 
 export function formatArea(m2) {

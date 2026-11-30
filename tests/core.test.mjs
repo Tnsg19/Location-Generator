@@ -121,7 +121,7 @@ test('OSM intersections = nodes with degree ≥ 3', () => {
   acc.addElements([...nodes, way(103, [6, 7, 8])]); // same way again from a neighbouring tile
   const res = acc.finish();
   const found = [];
-  for (let i = 0; i < res.intersections.length; i += 2) found.push(`${res.intersections[i]},${res.intersections[i + 1]}`);
+  for (let i = 0; i < res.intersections.length; i += 3) found.push(`${res.intersections[i]},${res.intersections[i + 1]}`);
   assert.deepEqual(found.sort(), ['0,0.001', '0.01,0.001', '0.02,0.001'].sort());
   assert.equal(res.stats.ways, 7);
   assert.equal(res.stats.segments, 2 + 1 + 1 + 2 + 2 + 3 + 1);
@@ -135,7 +135,7 @@ test('OSM parser also works from `out geom` coordinates only (no node ids)', () 
     { type: 'way', id: 1, geometry: g([0, 0], [0, 0.001], [0, 0.002]) },
     { type: 'way', id: 2, geometry: g([0.001, 0.001], [0, 0.001]) },
   ]);
-  assert.deepEqual([...acc.finish().intersections], [0, 0.001]);
+  assert.deepEqual([...acc.finish().intersections], [0, 0.001, 0]);
 });
 
 test('tiles cover the region on a global grid', () => {
@@ -182,7 +182,7 @@ test('generator: unofficial mode rejects official panos; intersections exhaust c
   assert.equal(s1.found, 0);
   assert.match(s1.reason, /saturated/);
 
-  const inters = new Float64Array([0.1, 0.1, 0.5, 0.5, 0.9, 0.9]);
+  const inters = new Float64Array([0.1, 0.1, 0, 0.5, 0.5, 20, 0.9, 0.9, 0]);
   let n = 0;
   const any = async (lat, lng) => ({ panoId: `p${n++}`.padEnd(22, '0'), lat, lng, official: true, links: [] });
   const s2 = await runGenerator({

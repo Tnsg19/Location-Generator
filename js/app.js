@@ -1,16 +1,27 @@
-// app.js — UI wiring: map, region drawing, settings, generation run, export.
+// app.js — UI wiring: map, regions, settings, generation runs, export.
 
-import { Region, RegionSet, LineSampler, geojsonPolygons, formatArea } from './geo.js';
+import {
+  Region, RegionSet, LineSampler, geojsonFeatures, regionsToGeoJSON, circleRing, haversine, formatArea,
+} from './geo.js';
 import { ROAD_CLASSES, HIGHWAY_CLASSES, OVERPASS_ENDPOINTS, highwayRegex, tileBBoxes } from './osm-core.js';
 import { MODES, makeCandidateSource, runGenerator } from './generator.js';
-import { createStreetViewLookup } from './streetview.js';
+import { createStreetView } from './streetview.js';
+import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
 import { loadGoogleMaps } from './maps-loader.js';
 
-const AUTO_OSM_MAX_KM2 = 20000; // "Auto" road data: OSM below this area, coverage snap above
+const COUNTRY_URL =
+  'https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@v5.1.2/geojson/ne_50m_admin_0_countries.geojson';
 const TILE_DEG = { roads: 0.5, intersections: 0.5, highways: 3 };
 const TILE_WARN = 40;
-const COLOR = { region: '#0d9488', official: '#2563eb', unofficial: '#ea580c' };
+const COLOR = {
+  include: '#0d9488', exclude: '#dc2626', disabled: '#94a3b8', official: '#2563eb', unofficial: '#ea580c',
+};
+const PERSIST = [
+  'distribution', 'target', 'dupKm', 'radius', 'concurrency', 'dateMode', 'dateFrom', 'dateTo', 'dateHistory',
+  'roadSource', 'osmMaxKm2', 'groupRoundabouts', 'mergeMeters', 'includeLinks', 'outdoorOnly', 'headingMode',
+  'showCoverage', 'mapName', 'pinPanoId',
+];
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -18,15 +29,24 @@ const store = {
     try { const v = localStorage.getItem(`lg.${k}`); return v == null ? d : JSON.parse(v); } catch { return d; }
   },
   set(k, v) {
-    try { localStorage.setItem(`lg.${k}`, JSON.stringify(v)); } catch { /* quota / private mode */ }
+    try { localStorage.setItem(`lg.${k}`, JSON.stringify(v)); return true; } catch { return false; }
   },
 };
 
+function el(tag, props = {}, children = []) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+const button = (text, className, title, onclick) => el('button', { type: 'button', textContent: text, className, title, onclick });
+const fmtDist = (m) => (m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km`);
+
 const S = {
-  g: null, maps: null, map: null, lookup: null, coverage: null, info: null,
-  regions: [], regionSeq: 0, version: 0, rsCache: null, osmCache: new Map(),
+  g: null, maps: null, map: null, sv: null, coverage: null, info: null,
+  regions: [], regionSeq: 0, rsCache: null,
+  osmCache: new Map(), worker: null, workerSeq: 0, downloaded: new Set(),
   pins: [], counts: { official: 0, unofficial: 0 },
-  draw: null, run: null,
+  draw: null, run: null, countries: null, countryPick: new Set(), warnedStorage: false,
 };
 
 /* ================================================================ settings UI */
@@ -43,60 +63,69 @@ function buildControls() {
     .map((c) => `<label class="chip"><input type="checkbox" value="${c.id}"${(saved ? saved.includes(c.id) : c.on) ? ' checked' : ''}><span>${c.label}</span></label>`)
     .join('');
 
-  for (const id of ['target', 'dupKm', 'radius', 'concurrency', 'roadSource', 'includeLinks',
-    'outdoorOnly', 'headingMode', 'showCoverage', 'mapName', 'pinPanoId']) {
-    const el = $(id);
+  for (const id of PERSIST) {
+    const input = $(id);
     const v = store.get(`in.${id}`, null);
-    if (v != null) { if (el.type === 'checkbox') el.checked = v; else el.value = v; }
-    el.addEventListener('change', () => store.set(`in.${id}`, el.type === 'checkbox' ? el.checked : el.value));
+    if (v != null) { if (input.type === 'checkbox') input.checked = v; else input.value = v; }
+    input.addEventListener('change', () => store.set(`in.${id}`, input.type === 'checkbox' ? input.checked : input.value));
   }
 
-  $('modeList').addEventListener('change', () => { store.set('mode', currentMode()); updateModeUI(); });
-  $('roadSource').addEventListener('change', updateModeUI);
+  $('modeList').addEventListener('change', () => { store.set('mode', currentMode()); updateUI(); });
+  for (const id of ['roadSource', 'osmMaxKm2', 'dateMode', 'distribution']) $(id).addEventListener('change', updateUI);
+  $('target').addEventListener('change', renderRegions);
   $('roadClasses').addEventListener('change', () =>
     store.set('roadClasses', [...document.querySelectorAll('#roadClasses input:checked')].map((i) => i.value)));
   $('showCoverage').addEventListener('change', (e) => S.coverage?.setMap(e.target.checked ? S.map : null));
-  updateModeUI();
+  updateUI();
 }
 
 const currentMode = () => document.querySelector('input[name="mode"]:checked')?.value || 'road';
+const numOf = (id, d) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? v : d; };
 
 function readSettings() {
-  const num = (id, d) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? v : d; };
   return {
     mode: currentMode(),
-    target: Math.max(1, Math.floor(num('target', 100))),
-    dupMeters: Math.max(0, num('dupKm', 1)) * 1000,
-    radius: $('radius').value.trim() === '' ? null : Math.max(1, num('radius', 50)),
-    concurrency: Math.min(64, Math.max(1, Math.floor(num('concurrency', 20)))),
+    distribution: $('distribution').value,
+    target: Math.max(1, Math.floor(numOf('target', 100))),
+    dupMeters: Math.max(0, numOf('dupKm', 1)) * 1000,
+    radius: $('radius').value.trim() === '' ? null : Math.max(1, numOf('radius', 50)),
+    concurrency: Math.min(64, Math.max(1, Math.floor(numOf('concurrency', 20)))),
+    dateMode: $('dateMode').value,
+    dateFrom: $('dateFrom').value,
+    dateTo: $('dateTo').value,
+    dateHistory: $('dateHistory').checked,
     roadSource: $('roadSource').value,
+    osmMaxKm2: Math.max(0, numOf('osmMaxKm2', 20000)),
     roadClasses: [...document.querySelectorAll('#roadClasses input:checked')].map((i) => i.value),
     includeLinks: $('includeLinks').checked,
+    groupRoundabouts: $('groupRoundabouts').checked,
+    mergeMeters: Math.min(300, Math.max(0, numOf('mergeMeters', 50))),
     outdoorOnly: $('outdoorOnly').checked,
     headingMode: $('headingMode').value,
   };
 }
 
-function effectiveRoadSource(mode, roadSource, rs) {
+function effectiveRoadSource(mode, roadSource, rs, maxKm2) {
   if (mode !== 'road') return null;
   if (roadSource !== 'auto') return roadSource;
-  return rs && rs.area / 1e6 > AUTO_OSM_MAX_KM2 ? 'snap' : 'osm';
+  return rs && rs.area / 1e6 > maxKm2 ? 'snap' : 'osm';
 }
 
-function defaultRadius(mode, roadSource) {
-  return roadSource === 'snap' ? MODES.road.snapRadius : MODES[mode].radius;
-}
+const defaultRadius = (mode, roadSource) => (roadSource === 'snap' ? MODES.road.snapRadius : MODES[mode].radius);
 
-function updateModeUI() {
+function updateUI() {
   const mode = currentMode();
-  for (const el of document.querySelectorAll('.setting[data-modes]')) {
-    el.hidden = !el.dataset.modes.split(' ').includes(mode);
-  }
-  const rs = S.regions.length ? getRegionSet() : null;
-  const src = effectiveRoadSource(mode, $('roadSource').value, rs);
-  // Road types only matter when OSM is actually used.
-  if (mode === 'road' && src === 'snap') document.querySelector('.setting[data-modes="road intersection"]').hidden = true;
+  for (const e of document.querySelectorAll('[data-modes]')) e.hidden = !e.dataset.modes.split(' ').includes(mode);
+  const dm = $('dateMode').value;
+  for (const e of document.querySelectorAll('[data-date]')) e.hidden = !e.dataset.date.split(' ').includes(dm);
+  $('osmMaxRow').hidden = $('roadSource').value !== 'auto';
+  const rs = includeRegions().length ? fullSet().rs : null;
+  const src = effectiveRoadSource(mode, $('roadSource').value, rs, numOf('osmMaxKm2', 20000));
+  if (mode === 'road' && src === 'snap') $('roadTypesRow').hidden = true; // road types only matter for OSM
   $('radius').placeholder = `auto (${defaultRadius(mode, src)} m)`;
+  const per = $('distribution').value === 'per-region';
+  $('targetLabel').textContent = per ? 'Pins per region (default)' : 'Pins to generate';
+  document.body.classList.toggle('per-region', per);
 }
 
 /* ===================================================================== boot */
@@ -145,7 +174,7 @@ async function initMap(g) {
     streetViewControl: true,
     mapTypeControl: true,
   });
-  S.lookup = createStreetViewLookup(sv);
+  S.sv = createStreetView(sv);
   S.coverage = new sv.StreetViewCoverageLayer();
   if ($('showCoverage').checked) S.coverage.setMap(S.map);
   S.info = new maps.InfoWindow();
@@ -170,7 +199,10 @@ async function initMap(g) {
     store.set('view', { center: { lat: c.lat(), lng: c.lng() }, zoom: S.map.getZoom() });
   });
 
-  for (const r of store.get('regions', [])) addRegion(r.parts, { name: r.name, fit: false });
+  for (const r of store.get('regions', [])) {
+    addRegion(r.parts, { name: r.name, kind: r.kind, enabled: r.enabled !== false, count: r.count ?? null, fit: false, save: false });
+  }
+  regionsChanged();
   for (const p of S.pins) if (!p.feature && !p.removed) p.feature = addFeature(p); // pins loaded before the map
 }
 
@@ -180,38 +212,38 @@ const rectPath = (a, b) => [
   { lat: a.lat, lng: a.lng }, { lat: a.lat, lng: b.lng },
   { lat: b.lat, lng: b.lng }, { lat: b.lat, lng: a.lng },
 ];
+const toLatLngs = (ring) => ring.map(([lat, lng]) => ({ lat, lng }));
+
+function regionStyle(r) {
+  const c = r.enabled ? COLOR[r.kind] : COLOR.disabled;
+  return {
+    strokeColor: c,
+    fillColor: c,
+    strokeOpacity: r.enabled ? 0.9 : 0.5,
+    strokeWeight: r.editing ? 3 : 2,
+    fillOpacity: !r.enabled ? 0.03 : r.kind === 'exclude' ? 0.2 : 0.08,
+    zIndex: r.kind === 'exclude' ? 2 : 1,
+  };
+}
 
 /** parts: [polygon], polygon: [outerRing, ...holes], ring: [[lat,lng], ...] */
-function addRegion(parts, { name, fit = true } = {}) {
-  const verts = parts.reduce((a, p) => a + p.reduce((b, r) => b + r.length, 0), 0);
-  const editable = parts.length === 1 && verts <= 300;
-  const polys = parts.map((rings) => {
-    const poly = new S.maps.Polygon({
-      map: S.map,
-      paths: rings.map((ring) => ring.map(([lat, lng]) => ({ lat, lng }))),
-      editable,
-      strokeColor: COLOR.region,
-      strokeWeight: 2,
-      fillColor: COLOR.region,
-      fillOpacity: 0.08,
-      zIndex: 1,
-    });
+function addRegion(parts, { name, kind = 'include', enabled = true, count = null, fit = true, save = true } = {}) {
+  const r = {
+    id: ++S.regionSeq, name: name || `Region ${S.regionSeq}`, kind, enabled, count,
+    editing: false, version: 0, polys: [], geo: null, area: 0,
+  };
+  r.polys = parts.map((rings) => {
+    const poly = new S.maps.Polygon({ map: S.map, paths: rings.map(toLatLngs), editable: false, ...regionStyle(r) });
     poly.addListener('click', (e) => S.draw && onDrawClick(e.latLng));
     poly.addListener('mousemove', (e) => S.draw && onDrawMove(e.latLng));
-    if (editable) {
-      poly.getPaths().forEach((path) =>
-        ['set_at', 'insert_at', 'remove_at'].forEach((ev) => path.addListener(ev, regionsChanged)));
-    }
+    poly.getPaths().forEach((path) =>
+      ['set_at', 'insert_at', 'remove_at'].forEach((ev) => path.addListener(ev, () => r.editing && regionEdited(r))));
     return poly;
   });
-  const region = { id: ++S.regionSeq, name: name || `Region ${S.regionSeq}`, polys };
-  S.regions.push(region);
-  regionsChanged();
-  if (fit) {
-    const b = new S.g.maps.LatLngBounds();
-    for (const p of parts) for (const [lat, lng] of p[0]) b.extend({ lat, lng });
-    S.map.fitBounds(b, 40);
-  }
+  S.regions.push(r);
+  if (save) regionsChanged();
+  if (fit) fitRegions([r]);
+  return r;
 }
 
 function regionParts(r) {
@@ -219,66 +251,212 @@ function regionParts(r) {
     poly.getPaths().getArray().map((path) => path.getArray().map((ll) => [ll.lat(), ll.lng()])));
 }
 
-function regionsChanged() {
-  S.version++;
-  S.rsCache = null;
-  S.osmCache.clear();
-  renderRegions();
-  updateModeUI();
-  store.set('regions', S.regions.map((r) => ({
-    name: r.name,
-    parts: regionParts(r).map((rings) => rings.map((ring) => ring.map(([a, b]) => [+a.toFixed(6), +b.toFixed(6)]))),
-  })));
+function regionGeo(r) {
+  if (!r.geo) {
+    r.geo = regionParts(r).map((rings) => new Region(rings));
+    r.area = r.geo.reduce((a, p) => a + p.area, 0);
+    r.vertices = r.geo.reduce((a, p) => a + p.vertexCount, 0);
+  }
+  return r.geo;
 }
 
-function getRegionSet() {
-  if (!S.rsCache) {
-    const all = [];
-    for (const r of S.regions) {
-      const parts = regionParts(r).map((rings) => new Region(rings));
-      r.area = parts.reduce((a, p) => a + p.area, 0);
-      all.push(...parts);
-    }
-    S.rsCache = new RegionSet(all);
-  }
+const includeRegions = () => S.regions.filter((r) => r.enabled && r.kind === 'include');
+
+/** RegionSet for some include regions minus every enabled exclude region, plus a cache signature. */
+function buildSet(incs) {
+  const exc = S.regions.filter((r) => r.enabled && r.kind === 'exclude');
+  const rs = new RegionSet(incs.flatMap(regionGeo), exc.flatMap(regionGeo));
+  const sig = `${incs.map((r) => `${r.id}.${r.version}`).join(',')}|${exc.map((r) => `${r.id}.${r.version}`).join(',')}`;
+  return { rs, sig };
+}
+
+function fullSet() {
+  if (!S.rsCache) S.rsCache = buildSet(includeRegions());
   return S.rsCache;
 }
 
-function renderRegions() {
-  const rs = getRegionSet();
-  const list = $('regionList');
-  list.replaceChildren(...S.regions.map((r) => {
-    const li = document.createElement('li');
-    const name = document.createElement('span');
-    name.className = 'name';
-    name.textContent = r.name;
-    const area = document.createElement('span');
-    area.className = 'muted small';
-    area.textContent = formatArea(r.area || 0);
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'icon';
-    del.title = 'Remove region';
-    del.textContent = '✕';
-    del.onclick = () => {
-      r.polys.forEach((p) => p.setMap(null));
-      S.regions = S.regions.filter((x) => x !== r);
-      regionsChanged();
-    };
-    li.append(Object.assign(document.createElement('i'), { className: 'swatch' }), name, area, del);
-    return li;
-  }));
-  $('regionSummary').textContent = S.regions.length
-    ? `${S.regions.length} region${S.regions.length > 1 ? 's' : ''} · ${formatArea(rs.area)} total`
-    : 'No region yet — draw one on the map or import a GeoJSON polygon.';
+function regionEdited(r) {
+  r.version++;
+  r.geo = null;
+  regionsChanged();
 }
+
+function regionsChanged() {
+  S.rsCache = null;
+  renderRegions();
+  updateUI();
+  saveRegions();
+}
+
+function saveRegions() {
+  const ok = store.set('regions', S.regions.map((r) => ({
+    name: r.name, kind: r.kind, enabled: r.enabled, count: r.count,
+    parts: regionParts(r).map((rings) => rings.map((ring) => ring.map(([a, b]) => [+a.toFixed(5), +b.toFixed(5)]))),
+  })));
+  if (!ok && !S.warnedStorage) {
+    S.warnedStorage = true;
+    toast('Regions are too large to remember in this browser — use "Save regions" to keep them.', 'error');
+  }
+}
+
+function restyle(r) {
+  for (const p of r.polys) p.setOptions(regionStyle(r));
+}
+
+function removeRegion(r) {
+  r.polys.forEach((p) => p.setMap(null));
+  S.regions = S.regions.filter((x) => x !== r);
+  regionsChanged();
+}
+
+function toggleEdit(r) {
+  if (!r.editing && r.vertices > 2000 &&
+      !confirm(`"${r.name}" has ${r.vertices.toLocaleString()} points. Editing that many can be slow. Continue?`)) return;
+  r.editing = !r.editing;
+  r.polys.forEach((p) => p.setEditable(r.editing));
+  restyle(r);
+  renderRegions();
+}
+
+function fitRegions(list) {
+  const b = new S.g.maps.LatLngBounds();
+  for (const r of list) for (const g of regionGeo(r)) { b.extend({ lat: g.bbox.s, lng: g.bbox.w }); b.extend({ lat: g.bbox.n, lng: g.bbox.e }); }
+  if (!b.isEmpty()) S.map.fitBounds(b, 40);
+}
+
+function regionRow(r) {
+  regionGeo(r);
+  const on = el('input', { type: 'checkbox', checked: r.enabled, title: 'Use this region' });
+  on.onchange = () => { r.enabled = on.checked; restyle(r); regionsChanged(); };
+  const name = el('input', { type: 'text', value: r.name, className: 'name' });
+  name.setAttribute('aria-label', 'Region name');
+  name.onchange = () => { r.name = name.value.trim() || r.name; saveRegions(); };
+  const kind = el('select', { className: 'kind', title: 'Include or exclude this area' }, [
+    el('option', { value: 'include', textContent: 'Include' }),
+    el('option', { value: 'exclude', textContent: 'Exclude' }),
+  ]);
+  kind.value = r.kind;
+  kind.onchange = () => { r.kind = kind.value; restyle(r); regionsChanged(); };
+  const count = el('input', {
+    type: 'number', min: 1, className: 'count', title: 'Pins for this region',
+    placeholder: `${Math.max(1, Math.floor(numOf('target', 100)))} pins`, value: r.count ?? '',
+  });
+  count.setAttribute('aria-label', 'Pins for this region');
+  count.onchange = () => { const v = parseInt(count.value, 10); r.count = v > 0 ? v : null; saveRegions(); };
+  const row2 = [el('span', { className: 'area small muted', textContent: formatArea(r.area) }), kind];
+  if (r.kind === 'include') row2.push(count);
+  row2.push(
+    button('Zoom', 'small-btn', 'Zoom to region', () => fitRegions([r])),
+    button(r.editing ? 'Done' : 'Edit', r.editing ? 'small-btn primary' : 'small-btn', 'Edit the shape', () => toggleEdit(r)),
+  );
+  return el('li', { className: `region ${r.kind}${r.enabled ? '' : ' off'}` }, [
+    el('div', { className: 'row1' }, [on, el('i', { className: 'swatch' }), name, button('✕', 'icon', 'Remove region', () => removeRegion(r))]),
+    el('div', { className: 'row2' }, row2),
+  ]);
+}
+
+function renderRegions() {
+  $('regionList').replaceChildren(...S.regions.map(regionRow));
+  $('regionTools').hidden = !S.regions.length;
+  const inc = includeRegions().length;
+  const exc = S.regions.filter((r) => r.enabled && r.kind === 'exclude').length;
+  const off = S.regions.filter((r) => !r.enabled).length;
+  $('regionSummary').textContent = S.regions.length
+    ? [`${inc} include`, exc && `${exc} exclude`, off && `${off} off`, inc && formatArea(fullSet().rs.area)].filter(Boolean).join(' · ')
+    : 'No region yet — draw one on the map, pick a country, or import GeoJSON.';
+}
+
+$('btnClearRegions').onclick = () => {
+  if (!confirm(`Remove all ${S.regions.length} regions?`)) return;
+  S.regions.forEach((r) => r.polys.forEach((p) => p.setMap(null)));
+  S.regions = [];
+  regionsChanged();
+};
+
+$('btnSaveRegions').onclick = () => {
+  const gj = regionsToGeoJSON(S.regions.map((r) => ({ ...r, parts: regionParts(r) })));
+  downloadText('regions.geojson', JSON.stringify(gj));
+};
+
+$('fileGeo').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (!S.map) return showKeyOverlay();
+  try {
+    const feats = geojsonFeatures(JSON.parse(await f.text()), f.name.replace(/\.(geo)?json$/i, ''));
+    if (!feats.length) throw new Error('No Polygon or MultiPolygon found in this file.');
+    const added = feats.map((ft) => addRegion(ft.polys, { ...ft, fit: false, save: false }));
+    regionsChanged();
+    fitRegions(added);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+});
+
+/* ----------------------------------------------------------- country picker */
+
+async function loadCountries() {
+  if (S.countries) return S.countries;
+  const res = await fetch(COUNTRY_URL);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const gj = await res.json();
+  S.countries = gj.features
+    .map((f) => ({
+      name: f.properties.NAME || f.properties.ADMIN,
+      iso: String(f.properties.ISO_A2_EH || f.properties.ISO_A2 || '').replace('-99', ''),
+      f,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return S.countries;
+}
+
+function renderCountryList() {
+  if (!S.countries) return;
+  const q = $('countrySearch').value.trim().toLowerCase();
+  const items = S.countries.filter((c) => !q || c.name.toLowerCase().includes(q) || c.iso.toLowerCase() === q);
+  $('countryList').replaceChildren(...items.map((c) => {
+    const box = el('input', { type: 'checkbox', checked: S.countryPick.has(c.name) });
+    box.onchange = () => {
+      if (box.checked) S.countryPick.add(c.name); else S.countryPick.delete(c.name);
+      $('countryPicked').textContent = S.countryPick.size;
+    };
+    return el('label', { className: 'country' }, [box, el('span', { textContent: c.name }), el('small', { textContent: c.iso })]);
+  }));
+  if (!items.length) $('countryList').replaceChildren(el('p', { className: 'small muted', textContent: 'No match.' }));
+}
+
+$('btnCountry').onclick = async () => {
+  if (!S.map) return showKeyOverlay();
+  S.countryPick.clear();
+  $('countryPicked').textContent = '0';
+  $('countrySearch').value = '';
+  $('countryDialog').showModal();
+  try {
+    await loadCountries();
+    renderCountryList();
+  } catch (err) {
+    $('countryList').replaceChildren(el('p', { className: 'error small', textContent: `Could not load country borders (${err.message}).` }));
+  }
+};
+$('countrySearch').addEventListener('input', renderCountryList);
+$('countrySearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+$('countryDialog').addEventListener('close', () => {
+  if ($('countryDialog').returnValue !== 'add' || !S.countries) return;
+  const added = S.countries
+    .filter((c) => S.countryPick.has(c.name))
+    .map((c) => addRegion(geojsonFeatures(c.f)[0].polys, { name: c.name, fit: false, save: false }));
+  if (!added.length) return;
+  regionsChanged();
+  fitRegions(added);
+});
 
 /* ================================================================== drawing */
 
 function startDraw(type) {
   if (!S.map) return showKeyOverlay();
   cancelDraw();
-  S.draw = { type, pts: [], shape: null };
+  S.draw = { type, pts: [], shape: null, radius: 0 };
   S.map.setOptions({ draggableCursor: 'crosshair', disableDoubleClickZoom: true });
   $('drawBar').hidden = false;
   $('drawUndo').hidden = $('drawFinish').hidden = type !== 'poly';
@@ -287,31 +465,42 @@ function startDraw(type) {
 
 function updateDrawText() {
   const d = S.draw;
-  $('drawText').textContent = d.type === 'rect'
-    ? (d.pts.length ? 'Click the opposite corner' : 'Click the first corner')
-    : `Click to add points (${d.pts.length}) · double-click or Finish to close`;
+  const text = {
+    rect: d.pts.length ? 'Click the opposite corner' : 'Click the first corner',
+    circle: d.pts.length ? `Radius ${fmtDist(d.radius)} — click to set` : 'Click the centre',
+    poly: `Click to add points (${d.pts.length}) · double-click or Finish to close`,
+  };
+  $('drawText').textContent = text[d.type];
 }
+
+const previewStyle = () => ({
+  map: S.map, clickable: false, strokeColor: COLOR.include, strokeWeight: 2, fillColor: COLOR.include, fillOpacity: 0.12,
+});
 
 function onDrawClick(ll) {
   const d = S.draw;
   const p = { lat: ll.lat(), lng: ll.lng() };
-  if (d.type === 'rect') {
+  if (d.type === 'rect' || d.type === 'circle') {
     if (!d.pts.length) {
       d.pts.push(p);
-      d.shape = new S.maps.Polygon({
-        map: S.map, paths: rectPath(p, p), clickable: false,
-        strokeColor: COLOR.region, strokeWeight: 2, fillColor: COLOR.region, fillOpacity: 0.12,
-      });
-    } else {
+      d.shape = new S.maps.Polygon({ ...previewStyle(), paths: d.type === 'rect' ? rectPath(p, p) : [] });
+    } else if (d.type === 'rect') {
       const path = rectPath(d.pts[0], p);
       cancelDraw();
       addRegion([[path.map((q) => [q.lat, q.lng])]], { name: `Rectangle ${S.regionSeq + 1}` });
+      return;
+    } else {
+      const c = d.pts[0];
+      const radius = haversine(c.lat, c.lng, p.lat, p.lng);
+      if (radius < 10) return;
+      cancelDraw();
+      addRegion([[circleRing(c.lat, c.lng, radius)]], { name: `Circle ${fmtDist(radius)}` });
       return;
     }
   } else {
     const last = d.pts[d.pts.length - 1];
     if (!last || last.lat !== p.lat || last.lng !== p.lng) d.pts.push(p); // dblclick = 2 identical clicks
-    d.shape ||= new S.maps.Polyline({ map: S.map, clickable: false, strokeColor: COLOR.region, strokeWeight: 2 });
+    d.shape ||= new S.maps.Polyline({ map: S.map, clickable: false, strokeColor: COLOR.include, strokeWeight: 2 });
     d.shape.setPath([...d.pts]);
   }
   updateDrawText();
@@ -322,7 +511,12 @@ function onDrawMove(ll) {
   if (!d.pts.length || !d.shape) return;
   const p = { lat: ll.lat(), lng: ll.lng() };
   if (d.type === 'rect') d.shape.setPaths(rectPath(d.pts[0], p));
-  else d.shape.setPath([...d.pts, p]);
+  else if (d.type === 'circle') {
+    const c = d.pts[0];
+    d.radius = haversine(c.lat, c.lng, p.lat, p.lng);
+    d.shape.setPaths(toLatLngs(circleRing(c.lat, c.lng, d.radius, 48)));
+    updateDrawText();
+  } else d.shape.setPath([...d.pts, p]);
 }
 
 function finishPolygon() {
@@ -344,6 +538,7 @@ function cancelDraw() {
 
 $('btnRect').onclick = () => startDraw('rect');
 $('btnPoly').onclick = () => startDraw('poly');
+$('btnCircle').onclick = () => startDraw('circle');
 $('drawFinish').onclick = finishPolygon;
 $('drawCancel').onclick = cancelDraw;
 $('drawUndo').onclick = () => {
@@ -357,6 +552,12 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') cancelDraw();
   if (e.key === 'Enter' && S.draw?.type === 'poly') finishPolygon();
 });
+for (const id of ['fileGeo', 'fileMap']) {
+  // keyboard access for the <label class="btn"> file pickers
+  document.querySelector(`label[for="${id}"]`).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $(id).click(); }
+  });
+}
 
 $('btnView').onclick = () => {
   if (!S.map) return showKeyOverlay();
@@ -366,20 +567,6 @@ $('btnView').onclick = () => {
   const path = rectPath({ lat: sw.lat(), lng: sw.lng() }, { lat: ne.lat(), lng: ne.lng() });
   addRegion([[path.map((q) => [q.lat, q.lng])]], { name: 'Map view', fit: false });
 };
-
-$('fileGeo').addEventListener('change', async (e) => {
-  const f = e.target.files[0];
-  e.target.value = '';
-  if (!f) return;
-  if (!S.map) return showKeyOverlay();
-  try {
-    const polys = geojsonPolygons(JSON.parse(await f.text()));
-    if (!polys.length) throw new Error('No Polygon or MultiPolygon found in this file.');
-    addRegion(polys, { name: f.name.replace(/\.(geo)?json$/i, '') });
-  } catch (err) {
-    toast(err.message, 'error');
-  }
-});
 
 /* ===================================================================== pins */
 
@@ -427,128 +614,182 @@ function onPinClick(e) {
   if (S.draw) return onDrawClick(e.latLng);
   const p = S.pins[e.feature.getProperty('i')];
   if (!p) return;
-  const el = document.createElement('div');
-  el.className = 'pin-info';
-  const title = document.createElement('b');
-  title.textContent = `${p.official ? 'Official' : 'Unofficial'} · ${p.panoDate || 'date unknown'}`;
-  const id = document.createElement('code');
-  id.textContent = p.panoId || 'no pano id';
-  const pos = document.createElement('div');
-  pos.textContent = `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)} · heading ${Math.round(p.heading || 0)}°`;
-  const row = document.createElement('div');
-  row.className = 'btn-row';
-  const view = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Street View' });
-  view.onclick = () => {
+  const view = button('Street View', '', 'Open this panorama', () => {
     const sv = S.map.getStreetView();
     if (p.panoId) sv.setPano(p.panoId); else sv.setPosition({ lat: p.lat, lng: p.lng });
     sv.setPov({ heading: p.heading || 0, pitch: 0 });
     sv.setVisible(true);
-  };
-  const del = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Delete', className: 'ghost' });
-  del.onclick = () => { removePin(p); S.info.close(); };
-  row.append(view, del);
-  el.append(title, id, pos, row);
-  S.info.setContent(el);
+  });
+  const del = button('Delete', 'ghost', 'Delete this pin', () => { removePin(p); S.info.close(); });
+  const content = el('div', { className: 'pin-info' }, [
+    el('b', { textContent: `${p.official ? 'Official' : 'Unofficial'} · ${p.panoDate || 'date unknown'}${p.locked ? ' · pano locked' : ''}` }),
+    el('code', { textContent: p.panoId || 'no pano id' }),
+    el('div', { textContent: `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)} · heading ${Math.round(p.heading || 0)}°` }),
+    el('div', { className: 'btn-row' }, [view, del]),
+  ]);
+  S.info.setContent(content);
   S.info.setPosition(e.latLng);
   S.info.open({ map: S.map });
 }
 
 /* =============================================================== generation */
 
+/** One long-lived worker: it keeps downloaded roads, so changing only the grouping is instant. */
 function runOsmWorker(msg, signal, onProgress) {
+  S.worker ||= new Worker(new URL('./osm-worker.js', import.meta.url), { type: 'module' });
+  const w = S.worker;
+  const id = ++S.workerSeq;
   return new Promise((resolve, reject) => {
-    const w = new Worker(new URL('./osm-worker.js', import.meta.url), { type: 'module' });
-    const abort = () => { w.terminate(); reject(new DOMException('Aborted', 'AbortError')); };
-    signal.addEventListener('abort', abort, { once: true });
-    const end = () => { signal.removeEventListener('abort', abort); w.terminate(); };
-    w.onmessage = ({ data }) => {
+    const cleanup = () => {
+      w.removeEventListener('message', onMsg);
+      w.removeEventListener('error', onErr);
+      signal.removeEventListener('abort', abort);
+    };
+    const kill = () => { w.terminate(); S.worker = null; S.downloaded.clear(); };
+    const onMsg = ({ data }) => {
+      if (data.id !== id) return;
       if (data.type === 'progress') return onProgress(data);
-      end();
+      cleanup();
       if (data.type === 'done') resolve(data); else reject(new Error(`OpenStreetMap download failed: ${data.message}`));
     };
-    w.onerror = (e) => { end(); reject(new Error(e.message || 'OSM worker failed')); };
-    w.postMessage(msg);
+    const onErr = (e) => { cleanup(); kill(); reject(new Error(e.message || 'OSM worker failed')); };
+    const abort = () => { cleanup(); kill(); reject(new DOMException('Aborted', 'AbortError')); };
+    w.addEventListener('message', onMsg);
+    w.addEventListener('error', onErr);
+    signal.addEventListener('abort', abort, { once: true });
+    w.postMessage({ ...msg, id });
   });
 }
 
-async function getOsmData(rs, mode, cfg, signal) {
+async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
   const kind = MODES[mode].osm; // roads | intersections | highways
   const classes = mode === 'highway' ? HIGHWAY_CLASSES : cfg.roadClasses;
   const regex = highwayRegex(classes, mode === 'highway' ? cfg.includeLinks : true);
-  const key = `${S.version}|${kind}|${regex}`;
+  const wantIntersections = kind === 'intersections';
+  const dataKey = `${sig}|${kind}|${regex}`;
+  const key = wantIntersections ? `${dataKey}|${cfg.groupRoundabouts}|${cfg.mergeMeters}` : dataKey;
   if (S.osmCache.has(key)) return S.osmCache.get(key);
 
   const tileDeg = TILE_DEG[kind];
   const nTiles = tileBBoxes(rs, tileDeg).length;
-  if (nTiles > TILE_WARN) {
+  if (!S.downloaded.has(dataKey) && nTiles > TILE_WARN) {
     const tip = mode === 'road' ? '\n\nTip: "Coverage snap" road data needs no download.' : '';
-    if (!confirm(`This region needs ${nTiles} OpenStreetMap requests and may take several minutes. Continue?${tip}`)) {
+    if (!confirm(`${prefix}this region needs ${nTiles} OpenStreetMap requests and may take several minutes. Continue?${tip}`)) {
       throw new DOMException('Aborted', 'AbortError');
     }
   }
-  setStatus(`Downloading OpenStreetMap roads… 0/${nTiles} tiles`);
+  setStatus(`${prefix}Downloading OpenStreetMap roads… 0/${nTiles} tiles`);
   const res = await runOsmWorker(
     {
-      regions: rs.toTransfer(), regex, tileDeg, endpoints: OVERPASS_ENDPOINTS,
-      wantSegments: kind !== 'intersections', wantIntersections: kind === 'intersections',
+      key: dataKey, regions: rs.toTransfer(), regex, tileDeg, endpoints: OVERPASS_ENDPOINTS,
+      wantSegments: !wantIntersections, wantIntersections,
+      mergeMeters: cfg.mergeMeters, groupRoundabouts: cfg.groupRoundabouts,
     },
     signal,
-    (p) => setStatus(`Downloading OpenStreetMap roads… ${p.done}/${p.total} tiles · ${p.ways.toLocaleString()} roads`),
+    (p) => setStatus(`${prefix}Downloading OpenStreetMap roads… ${p.done}/${p.total} tiles · ${p.ways.toLocaleString()} roads`),
   );
+  S.downloaded.add(dataKey);
+  const st = res.stats;
   const out = {
     sampler: res.segments.length ? new LineSampler(res.segments, res.cum) : null,
     intersections: res.intersections,
+    note: wantIntersections
+      ? `${st.intersections.toLocaleString()} intersections (${st.junctionNodes.toLocaleString()} junction points, ${st.roundabouts.toLocaleString()} roundabouts)`
+      : `${Math.round(st.roadKm).toLocaleString()} km of road`,
   };
   S.osmCache.set(key, out);
+  while (S.osmCache.size > 6) S.osmCache.delete(S.osmCache.keys().next().value);
   return out;
+}
+
+async function runJob(job, cfg, dateFilter, signal, prefix, progress) {
+  const { rs, sig } = job.set;
+  const mode = cfg.mode;
+  const m = MODES[mode];
+  const roadSource = effectiveRoadSource(mode, cfg.roadSource, rs, cfg.osmMaxKm2);
+  const useOsm = Boolean(m.osm) && roadSource !== 'snap';
+  let osm = {};
+  if (useOsm) {
+    if (mode !== 'highway' && !cfg.roadClasses.length) throw new Error('Select at least one road type.');
+    osm = await getOsmData(rs, sig, mode, cfg, signal, prefix);
+  }
+  const next = makeCandidateSource(useOsm ? mode : 'area', {
+    regionSet: rs, sampler: osm.sampler, intersections: osm.intersections,
+  });
+  setStatus(`${prefix}Searching Street View…${osm.note ? ` (${osm.note})` : ''}`);
+  const stats = await runGenerator({
+    next,
+    lookup: S.sv.lookup,
+    lookupById: S.sv.lookupById,
+    regionSet: rs,
+    target: job.target,
+    dupMeters: cfg.dupMeters,
+    radius: cfg.radius ?? defaultRadius(mode, roadSource),
+    concurrency: cfg.concurrency,
+    accept: m.accept,
+    officialOnly: m.officialOnly,
+    outdoorOnly: !m.officialOnly && cfg.outdoorOnly,
+    dateFilter,
+    existing: activePins(),
+    headingMode: cfg.headingMode,
+    signal,
+    onPin: (p) => addPins([p]),
+    onProgress: (s) => scheduleStats(s, progress),
+  });
+  stats.note = osm.note;
+  return stats;
 }
 
 async function generate() {
   if (S.run) return;
   if (!S.map) return showKeyOverlay();
   cancelDraw();
-  const rs = getRegionSet();
-  if (!rs.regions.length) return toast('Draw or import a region first.', 'error');
-  const cfg = readSettings();
-  const mode = cfg.mode;
-  const m = MODES[mode];
-  const roadSource = effectiveRoadSource(mode, cfg.roadSource, rs);
-  const useOsm = Boolean(m.osm) && roadSource !== 'snap';
+  let cfg, dateFilter;
+  try {
+    cfg = readSettings();
+    dateFilter = makeDateFilter({ mode: cfg.dateMode, from: cfg.dateFrom, to: cfg.dateTo, history: cfg.dateHistory });
+  } catch (err) {
+    return toast(err.message, 'error');
+  }
+  const incs = includeRegions();
+  if (!incs.length) {
+    return toast(S.regions.length ? 'Turn on at least one include region.' : 'Draw, pick or import a region first.', 'error');
+  }
+  const jobs = cfg.distribution === 'per-region'
+    ? incs.map((r) => ({ label: r.name, set: buildSet([r]), target: r.count ?? cfg.target }))
+    : [{ label: null, set: fullSet(), target: cfg.target }];
+  const progress = { before: 0, total: jobs.reduce((a, j) => a + j.target, 0) };
 
   const ctrl = new AbortController();
   S.run = ctrl;
   setRunning(true);
+  const t0 = Date.now();
+  const notes = [];
+  let historyMissing = false;
   try {
-    let osm = {};
-    if (useOsm) {
-      if (mode !== 'highway' && !cfg.roadClasses.length) throw new Error('Select at least one road type.');
-      osm = await getOsmData(rs, mode, cfg, ctrl.signal);
+    for (const [k, job] of jobs.entries()) {
+      if (ctrl.signal.aborted) break;
+      const prefix = jobs.length > 1 ? `${job.label} (${k + 1}/${jobs.length}): ` : '';
+      try {
+        const stats = await runJob(job, cfg, dateFilter, ctrl.signal, prefix, progress);
+        renderStats(stats, progress);
+        progress.before += stats.found;
+        if (jobs.length > 1) notes.push(`${job.label}: ${stats.found}/${job.target}`);
+        else notes.push(stats.reason);
+        if (dateFilter.mode === 'range' && dateFilter.history && stats.wrongDate && !stats.historySeen) historyMissing = true;
+      } catch (err) {
+        if (err.name === 'AbortError') throw err;
+        if (jobs.length === 1) throw err;
+        notes.push(`${job.label}: ${err.message}`);
+      }
     }
-    const next = makeCandidateSource(useOsm ? mode : 'area', {
-      regionSet: rs, sampler: osm.sampler, intersections: osm.intersections,
-    });
-    setStatus('Searching Street View…');
-    const stats = await runGenerator({
-      next,
-      lookup: S.lookup,
-      regionSet: rs,
-      target: cfg.target,
-      dupMeters: cfg.dupMeters,
-      radius: cfg.radius ?? defaultRadius(mode, roadSource),
-      concurrency: cfg.concurrency,
-      accept: m.accept,
-      officialOnly: m.officialOnly,
-      outdoorOnly: !m.officialOnly && cfg.outdoorOnly,
-      existing: activePins(),
-      headingMode: cfg.headingMode,
-      signal: ctrl.signal,
-      onPin: (p) => addPins([p]),
-      onProgress: scheduleStats,
-    });
-    renderStats(stats);
-    setStatus(`Done — ${stats.found.toLocaleString()} new pins in ${(stats.elapsed / 1000).toFixed(1)} s (${stats.reason}).`);
+    const secs = ((Date.now() - t0) / 1000).toFixed(1);
+    let msg = `Done — ${progress.before.toLocaleString()} new pins in ${secs} s. ${notes.join(' · ')}`;
+    if (ctrl.signal.aborted) msg = `Stopped — ${progress.before.toLocaleString()} new pins.`;
+    if (historyMissing) msg += ' Older-imagery data was not available from Google, so only current imagery was checked.';
+    setStatus(msg);
   } catch (err) {
-    if (err.name === 'AbortError') setStatus('Stopped.');
+    if (err.name === 'AbortError') setStatus(`Stopped — ${progress.before.toLocaleString()} new pins.`);
     else { setStatus(err.message); toast(err.message, 'error'); console.error(err); }
   } finally {
     S.run = null;
@@ -557,13 +798,14 @@ async function generate() {
 }
 
 let statsQueued = null;
-function scheduleStats(s) {
-  if (statsQueued) { statsQueued = s; return; }
-  statsQueued = s;
-  requestAnimationFrame(() => { renderStats(statsQueued); statsQueued = null; });
+function scheduleStats(s, progress) {
+  const pending = statsQueued;
+  statsQueued = [s, progress];
+  if (pending) return;
+  requestAnimationFrame(() => { const [a, b] = statsQueued; statsQueued = null; renderStats(a, b); });
 }
 
-function renderStats(s) {
+function renderStats(s, progress) {
   const secs = Math.max(0.001, (Date.now() - s.started) / 1000);
   const rows = [
     ['Found', `${s.found.toLocaleString()} / ${s.target.toLocaleString()}`],
@@ -573,13 +815,16 @@ function renderStats(s) {
     ['Duplicates skipped', s.dupSkipped],
   ];
   if (s.wrongType) rows.push(['Wrong type', s.wrongType]);
+  if (s.wrongDate) rows.push(['Wrong date', s.wrongDate]);
+  if (s.olderImagery) rows.push(['Older imagery used', s.olderImagery]);
   if (s.outside) rows.push(['Outside region', s.outside]);
   if (s.errors) rows.push(['Errors', s.errors]);
   rows.push(['Speed', `${(s.found / secs).toFixed(1)} pins/s`]);
   $('stats').innerHTML = rows
     .map(([k, v]) => `<dt>${k}</dt><dd>${typeof v === 'number' ? v.toLocaleString() : v}</dd>`)
     .join('');
-  $('progressBar').style.width = `${Math.min(100, (100 * s.found) / s.target)}%`;
+  const pct = progress ? (100 * (progress.before + s.found)) / progress.total : (100 * s.found) / s.target;
+  $('progressBar').style.width = `${Math.min(100, pct)}%`;
 }
 
 function setRunning(on) {
@@ -639,7 +884,7 @@ function toast(msg, kind = 'info') {
   t.className = `toast ${kind}`;
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 4500);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 5000);
 }
 
 buildControls();

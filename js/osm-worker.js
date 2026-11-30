@@ -1,11 +1,16 @@
 // osm-worker.js — downloads + parses OpenStreetMap roads off the main thread.
-// Message in:  { regions, regex, tileDeg, wantSegments, wantIntersections, endpoints }
-// Messages out: {type:'progress', done, total, ways} … {type:'done', segments, cum, intersections, stats}
+// Message in:  { id, key, regions:{inc,exc}, regex, tileDeg, wantSegments, wantIntersections,
+//                mergeMeters, groupRoundabouts, endpoints }
+// Messages out: {id, type:'progress', done, total, ways} … {id, type:'done', segments, cum, intersections, stats}
+//
+// Downloaded roads are kept per `key` (last 3), so re-running with different grouping
+// settings, or the same region again, needs no new download.
 
 import { RegionSet } from './geo.js';
 import { OsmAccumulator, buildQuery, tileBBoxes } from './osm-core.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cache = new Map();
 
 async function fetchOverpass(query, endpoints) {
   let lastErr;
@@ -24,27 +29,40 @@ async function fetchOverpass(query, endpoints) {
   throw lastErr;
 }
 
+async function download(data) {
+  const { id, regions, regex, tileDeg, wantSegments, wantIntersections, endpoints } = data;
+  const rs = RegionSet.fromTransfer(regions);
+  const tiles = tileBBoxes(rs, tileDeg);
+  const acc = new OsmAccumulator(rs, { wantSegments, wantIntersections });
+  let next = 0, done = 0;
+  // Overpass gives each client ~2 slots; more parallelism just gets 429s.
+  const lane = async () => {
+    while (next < tiles.length) {
+      const tile = tiles[next++];
+      const json = await fetchOverpass(buildQuery(tile, regex, { withTags: wantIntersections }), endpoints);
+      acc.addElements(json.elements || []);
+      done++;
+      self.postMessage({ id, type: 'progress', done, total: tiles.length, ways: acc.wayCount });
+    }
+  };
+  await Promise.all([lane(), lane()]);
+  return acc;
+}
+
 self.onmessage = async ({ data }) => {
-  const { regions, regex, tileDeg, wantSegments, wantIntersections, endpoints } = data;
+  const { id, key, mergeMeters, groupRoundabouts } = data;
   try {
-    const rs = RegionSet.fromTransfer(regions);
-    const tiles = tileBBoxes(rs, tileDeg);
-    const acc = new OsmAccumulator(rs, { wantSegments, wantIntersections });
-    let next = 0, done = 0;
-    // Overpass gives each client ~2 slots; more parallelism just gets 429s.
-    const lane = async () => {
-      while (next < tiles.length) {
-        const tile = tiles[next++];
-        const json = await fetchOverpass(buildQuery(tile, regex), endpoints);
-        acc.addElements(json.elements || []);
-        done++;
-        self.postMessage({ type: 'progress', done, total: tiles.length, ways: acc.wayCount });
-      }
-    };
-    await Promise.all([lane(), lane()]);
-    const out = acc.finish();
-    self.postMessage({ type: 'done', ...out }, [out.segments.buffer, out.cum.buffer, out.intersections.buffer]);
+    let acc = cache.get(key);
+    if (acc) cache.delete(key); // re-insert below = most recently used
+    else acc = await download(data);
+    cache.set(key, acc);
+    while (cache.size > 3) cache.delete(cache.keys().next().value);
+
+    if (mergeMeters != null) acc.mergeMeters = mergeMeters;
+    if (groupRoundabouts != null) acc.groupRoundabouts = groupRoundabouts;
+    const out = acc.finish(); // fresh copies each time, safe to transfer
+    self.postMessage({ id, type: 'done', ...out }, [out.segments.buffer, out.cum.buffer, out.intersections.buffer]);
   } catch (err) {
-    self.postMessage({ type: 'error', message: String(err?.message || err) });
+    self.postMessage({ id, type: 'error', message: String(err?.message || err) });
   }
 };

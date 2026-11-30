@@ -3,26 +3,36 @@
 ## Pipeline
 
 ```
-Region(s) ─► Candidate points ─► Pre-dedupe ─► Street View lookup ─► Filters ─► Pin
- drawn /      (depends on mode)   (spatial      (Maps JS API,         type, dedupe,
- GeoJSON                           hash)         N in parallel)        inside region
+Regions ─► Candidate points ─► Pre-dedupe ─► Street View lookup ─► Filters ─► Pin
+ include/    (depends on mode)   (spatial      (Maps JS API,         type, date, dedupe,
+ exclude                          hash)         N in parallel)        inside region
 ```
 
-1. **Region.** One or more polygons, drawn on the map (rectangle, polygon, current view) or
-   imported from GeoJSON (Polygon or MultiPolygon, holes supported).
+1. **Regions.** Each region is either drawn (rectangle, polygon, circle, current view),
+   picked from the country list (Natural Earth 1:50m borders), or imported from GeoJSON.
+   Each region can be:
+   - **Include** or **Exclude**. An exclude region cuts its area out of every include region.
+   - **On** or **off**. Off regions stay on the map but are not used.
+   - Renamed, zoomed to, or edited vertex by vertex.
+   - Saved to and loaded from a GeoJSON file, keeping name, include/exclude, on/off and count.
+
+   Pins are spread in one of two ways:
+   - **Across all regions by area.** One run over all include regions together.
+   - **Per region.** One run per include region, each with its own pin count.
+     Pins from earlier runs count toward the duplicate check of later runs.
 2. **Candidates.** Each mode produces candidate points differently (see the next section).
 3. **Pre-dedupe.** If a pin already sits within *duplicate range* of the candidate, the
-   candidate is dropped **before** any API call. This saves requests once a region fills up.
+   candidate is dropped **before** any API call.
 4. **Street View lookup.** `StreetViewService.getPanorama({location, radius, preference: NEAREST, sources})`,
    with `concurrency` requests in flight (default 20).
-5. **Filters, applied to the pano's real position.** Snapping can move a point up to `radius` metres:
-   - official vs unofficial (22-character pano id with a "© Google" copyright = official)
-   - pano id not already used
-   - no pin within duplicate range of the pano position
-   - still inside the region
-6. **Pin.** `{lat, lng, heading, panoId, panoDate}`. Exported in the same format as the sample file.
+5. **Filters.**
+   - Official vs unofficial (22-character pano id with a "© Google" copyright = official).
+   - **Panorama date.** See below. This step may swap in older imagery at the same spot.
+   - Applied to the pano's real position, because snapping can move it up to `radius` metres:
+     pano id not already used, no pin within duplicate range, still inside the regions.
+6. **Pin.** `{lat, lng, heading, panoId, panoDate, locked}`. Exported in the same format as the sample file.
 
-The run stops on the first of these: target reached; Stop pressed; all candidates tried
+A run stops on the first of these: target reached; Stop pressed; all candidates tried
 (intersection mode); 5,000 attempts in a row without a new pin (the region is full at this
 duplicate range); 40 API errors in a row.
 
@@ -31,13 +41,13 @@ duplicate range); 40 API errors in a row.
 | Mode | Candidate source | Lookup | Default radius |
 |---|---|---|---|
 | **Along roads** | Random point **uniform by road length** on OSM roads of the selected types | official only | 50 m |
-| **Intersections** | Every OSM junction in the region, in shuffled order, each tried once | official only | 30 m |
+| **Intersections** | Every grouped junction (see below), in shuffled order, each tried once | official only | 30 m + junction size |
 | **Highways / motorways** | Uniform by length on `motorway` + `trunk` (+ `_link` ramps, optional) | official only | 50 m |
 | **Unofficial** | Area-uniform random point | any source; keep **unofficial** only | 500 m |
 | **All (incl. unofficial)** | Area-uniform random point | any source; keep anything | 500 m |
 
 ### Road sampling (uniform by length)
-OSM ways are split into segments, and only segments whose midpoint is inside the region
+OSM ways are split into segments, and only segments whose midpoint is inside the regions
 are kept. Segments are stored in a `Float64Array` with a running total of lengths.
 One sample works like this:
 
@@ -47,27 +57,67 @@ i = binarySearch(cumulativeLength, t)        // O(log n)
 point = lerp(segment[i], (t - cum[i-1]) / len[i])
 ```
 
-Every metre of road is equally likely, so a 100 km road gets 100 times the pins of a 1 km road.
-The segment direction is kept and used as the fallback heading.
+Every metre of road is equally likely. The segment direction is kept and used as the fallback heading.
 
-### Intersection detection (graph degree ≥ 3)
-For each node, count its neighbours across all ways: +1 for the previous node in a way,
-+1 for the next.
+### Intersections: count every junction, one pin per real-world intersection
+
+**Step 1: find junction points.** For each node, count its neighbours across all ways:
++1 for the previous node in a way, +1 for the next.
 
 - A node in the middle of one road has degree **2**.
-- Two ways joined end to end (the same road split in OSM) also have degree **2**, so they are not counted.
-- A T-junction has degree **3**. A crossroads has degree **4**.
-- A roundabout's closing node has degree 2; each road joining the roundabout makes a degree-3 node.
+- Two ways joined end to end (the same road split in OSM) also have degree **2**, so they are not junctions.
+- Degree **≥ 3** is a junction: a T, a Y, a crossroads, or a roundabout exit.
 
-This takes one pass over the data and a `Map<nodeId, degree>`. Ways are de-duplicated by id,
-because a way that crosses a tile border is returned twice.
-The road-type chips also apply here. For example, selecting only Primary and above gives
-junctions between major roads only.
+**Step 2: drop carriageway splits.** Where a two-way road splits into a pair of one-way
+carriageways (the start or end of a divided road), the node also has degree 3, but it is
+not an intersection. It is recognised by three things:
+- the two one-way branches carry traffic in opposite directions (one in, one out);
+- they leave the node at a narrow angle (< 60°);
+- the third branch is two-way.
+
+A side road meeting a one-way street also has one "in" and one "out" one-way branch, but
+those point in opposite directions (~180°), so it still counts.
+
+**Step 3: group with union-find.**
+- **Roundabouts.** All nodes of `junction=roundabout|circular` ways are merged, including
+  roundabouts drawn as several ways. All exits become one intersection at the
+  roundabout's centre. Rings over 300 m across are treated as ordinary roads.
+- **Divided roads and complex junctions.** Junctions joined by a road piece shorter than
+  *merge distance* (default 50 m, adjustable, 0 = off) are merged. A divided road crossing
+  a street gives 2 junction points, and two divided roads crossing give 4; each becomes
+  one intersection. A cluster may not grow wider than 4 × merge distance, so a dense
+  street grid can't chain into one giant cluster.
+
+**Step 4: one candidate per cluster.** The candidate is the cluster's centre plus its size.
+The Street View search radius is widened by that size (max +150 m), so a pano on the ring of
+a large roundabout is still found. The camera heading points from the pano toward the centre.
+
+The road-type chips limit which roads take part. For example, selecting Primary and
+above gives junctions between major roads only.
 
 ### Area-uniform points
 The point is sampled uniformly **on the sphere** inside the bounding box:
-`lat = asin(U(sin s, sin n))`, `lng = U(w, e)`. Points outside the polygon are rejected and
-redrawn. With plain uniform latitude, points near the poles would be over-sampled.
+`lat = asin(U(sin s, sin n))`, `lng = U(w, e)`. Points outside the include regions, or
+inside an exclude region, are rejected and redrawn.
+
+## Panorama date filter
+
+| Setting | Behaviour |
+|---|---|
+| **Any date** | Use the panorama Street View returns (normally the newest). |
+| **Latest imagery only** | Use the newest panorama at the spot. If Google lists a newer one than the default, switch to it and lock it. |
+| **Date range** (e.g. 2016 – 2022) | Keep the current panorama if its date is in range. Otherwise, with "Also search older imagery" on, pick the **newest older panorama inside the range** and lock it. If none fits, reject the spot. |
+
+From and To accept `YYYY` or `YYYY-MM`, and either one can be empty for an open range.
+"2016" means from 2016-01, and "2022" means up to 2022-12.
+
+The list of older panoramas comes from the `time` field of the `getPanorama` response.
+That field is **not documented** by Google, so it is read defensively (see `parseHistory`).
+If it is missing, only the current imagery is checked, and the status line says so.
+
+A **locked** pin is exported with its top-level `panoId` set. Without it, GeoGuessr would
+show the current imagery instead of the chosen older panorama. The "Lock pano ID for every
+pin" checkbox does the same for all pins.
 
 ## Why it is fast
 
@@ -78,34 +128,39 @@ The only slow step is the network call to Street View (about 100–300 ms each).
 | Parallel `getPanorama` pool (default 20) | `generator.js` | about 20× faster than sequential |
 | Duplicate check **before** the API call | `generator.js` | avoids wasted requests |
 | Duplicate check with a **3-D spatial hash**: points become unit vectors in cubes the size of the duplicate range, so only 27 neighbour cubes are checked; no special case at the poles or the date line | `DupGrid` | O(1) per check |
-| Point-in-polygon with a **grid index**: each cell stores whether its centre is inside, plus the polygon edges that touch it; a query flips that state for each edge crossed between the cell centre and the point | `Region` | ~O(1), even for country outlines with 10k+ vertices |
+| Point-in-polygon with a **grid index**: each cell stores whether its centre is inside, plus the polygon edges that touch it; a query flips that state for each edge crossed between the cell centre and the point | `Region` | ~O(1). On real borders it is 12–23× faster than plain ray casting with identical results (Canada: 141 parts, 11k vertices, indexed in 26 ms) |
 | Road sampling with prefix sums and binary search | `LineSampler` | O(log n) |
+| Junction grouping: one pass to count node degrees, then union-find with path compression | `OsmAccumulator` | ~linear in road nodes |
 | Lazy Fisher–Yates shuffle (no repeats, no full shuffle up front) | `shuffledIndices` | O(1) per draw |
-| OSM download, JSON parsing and graph building in a **Web Worker**; results returned as transferable typed arrays | `osm-worker.js` | UI never freezes |
-| Overpass `out skel geom qt` (no tags, smallest payload); big regions split into tiles, 2 tiles in parallel | `osm-core.js` | |
-| OSM result cached per region and road-type set | `app.js` | a second run with the same region and road types downloads nothing |
+| OSM download, JSON parsing and grouping in a **long-lived Web Worker** that keeps the last 3 downloads | `osm-worker.js` | UI never freezes; changing only the grouping settings needs no new download |
+| Overpass `out skel geom qt` (no tags); tags are downloaded only for roundabouts and one-way roads; big regions split into tiles, 2 in parallel | `osm-core.js` | smallest payload |
 | Map pins on one `google.maps.Data` layer; counter and stats updated once per animation frame | `app.js` | handles thousands of pins |
 
 ### Big regions (countries)
 OSM road data for a whole country can be hundreds of MB. Road mode therefore has a
 **"Coverage snap"** source: area-uniform points, snapped to the nearest *official* pano
 within 1 km. It needs no download, and because official coverage is almost all on roads,
-it still lands on roads. In **Auto** (the default), regions over 20,000 km² use snap and
-smaller ones use OSM. Highway mode stays practical at country scale because only
-motorway and trunk roads are downloaded, in 3° tiles. Before downloading more than
-40 tiles, the page asks for confirmation.
+it still lands on roads.
+
+In **Auto** (the default), regions up to a size **you set** use OSM, and larger ones use snap.
+The default limit is 20,000 km². You can also force either source.
+
+Highway mode stays practical at country scale because only motorway and trunk roads are
+downloaded, in 3° tiles. Before downloading more than 40 tiles, the page asks for confirmation.
 
 ## Known biases and limits
 
 - **Snapping bias.** Area sampling plus "nearest pano" favours isolated panos, because a lonely
-  pano collects all the points around it. Road and intersection modes avoid most of this,
-  since candidates are already on roads.
+  pano collects all the points around it. Road and intersection modes avoid most of this.
 - **Unofficial mode.** The API cannot search for unofficial panos only. With "any source",
   the nearest pano is usually official wherever cars have driven, so unofficial pins come
   mostly from places without car coverage. Expect a low hit rate.
 - **OSM coverage ≠ Street View coverage.** Roads without imagery are tried, and they are
   rejected when no pano is within the radius.
-- Regions that cross the antimeridian (±180°) are not supported yet.
+- **Older-imagery data is undocumented** (see the date filter section). If Google changes it,
+  the date range falls back to current imagery only.
+- Regions that cross the antimeridian (±180°) are not supported, except as separate
+  parts, the way Natural Earth splits Russia and Fiji.
 - Polygon edges are treated as straight lines in latitude/longitude. Over very long edges
   this differs slightly from the line drawn on the map.
 
@@ -119,5 +174,4 @@ The same shape as the sample `All Saved Location.json`, one coordinate per line:
 ]}
 ```
 
-"Lock pano ID" also fills the top-level `panoId`, which pins that exact panorama.
 Loaded JSON files are re-exported unchanged, byte for byte, and their pins count toward the duplicate check.

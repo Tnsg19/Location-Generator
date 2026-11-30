@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Location Generator</title>
+  <meta name="description" content="Generate random Street View locations along roads, intersections, highways or unofficial coverage inside any region, and export them as map JSON.">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
@@ -11,21 +12,27 @@
   <aside id="panel">
     <header class="brand">
       <h1>Location Generator</h1>
-      <p>Random Street View locations inside a region</p>
+      <p>Random Street View locations inside your regions</p>
     </header>
 
-    <!-- 1. Region -->
+    <!-- 1. Regions -->
     <section class="card">
-      <h2><span class="step">1</span>Region</h2>
+      <h2><span class="step">1</span>Regions</h2>
       <div class="btn-row">
         <button type="button" id="btnRect">Rectangle</button>
         <button type="button" id="btnPoly">Polygon</button>
+        <button type="button" id="btnCircle">Circle</button>
         <button type="button" id="btnView">Current view</button>
-        <label class="btn" for="fileGeo">GeoJSON…</label>
-        <input type="file" id="fileGeo" accept=".json,.geojson,application/json" hidden>
+        <button type="button" id="btnCountry">Country…</button>
+        <label class="btn" for="fileGeo" tabindex="0">GeoJSON…</label>
+        <input type="file" id="fileGeo" accept=".json,.geojson,application/json,application/geo+json" hidden>
       </div>
       <ul id="regionList" class="region-list"></ul>
-      <p id="regionSummary" class="muted small">No region yet — draw one on the map or import a GeoJSON polygon.</p>
+      <p id="regionSummary" class="muted small">No region yet — draw one on the map, pick a country, or import GeoJSON.</p>
+      <div class="btn-row" id="regionTools" hidden>
+        <button type="button" id="btnSaveRegions" class="ghost">Save regions (GeoJSON)</button>
+        <button type="button" id="btnClearRegions" class="ghost">Remove all</button>
+      </div>
     </section>
 
     <!-- 2. Mode -->
@@ -37,8 +44,16 @@
     <!-- 3. Settings -->
     <section class="card">
       <h2><span class="step">3</span>Settings</h2>
+
+      <label>Spread pins
+        <select id="distribution">
+          <option value="area">Across all regions (by area)</option>
+          <option value="per-region">Per region (count on each region)</option>
+        </select>
+      </label>
+
       <div class="grid2">
-        <label>Pins to generate
+        <label><span id="targetLabel">Pins to generate</span>
           <input type="number" id="target" min="1" max="100000" value="100">
         </label>
         <label>Duplicate range (km)
@@ -52,20 +67,51 @@
         </label>
       </div>
 
+      <fieldset class="group">
+        <legend>Panorama date</legend>
+        <select id="dateMode" aria-label="Panorama date">
+          <option value="any">Any date</option>
+          <option value="latest">Latest imagery only</option>
+          <option value="range">Date range</option>
+        </select>
+        <div class="grid2" data-date="range">
+          <label>From
+            <input type="text" id="dateFrom" placeholder="YYYY or YYYY-MM" inputmode="numeric" maxlength="7">
+          </label>
+          <label>To
+            <input type="text" id="dateTo" placeholder="YYYY or YYYY-MM" inputmode="numeric" maxlength="7">
+          </label>
+        </div>
+        <label class="check" data-date="range"><input type="checkbox" id="dateHistory" checked> Also search older imagery at each spot</label>
+        <p class="small muted" data-date="range latest">When older imagery is used, its pano ID is locked in the export.</p>
+      </fieldset>
+
       <div class="setting" data-modes="road">
         <label>Road data
           <select id="roadSource">
-            <option value="auto">Auto (OSM for small regions, snap for large)</option>
+            <option value="auto">Auto — by region size</option>
             <option value="osm">OpenStreetMap roads — uniform by length</option>
             <option value="snap">Coverage snap — no download, fastest start</option>
           </select>
         </label>
+        <label id="osmMaxRow">Use OpenStreetMap for regions up to (km²)
+          <input type="number" id="osmMaxKm2" min="0" step="1000" value="20000">
+        </label>
       </div>
 
-      <div class="setting" data-modes="road intersection">
+      <div class="setting" data-modes="road intersection" id="roadTypesRow">
         <span class="label">Road types</span>
         <div id="roadClasses" class="chips"></div>
       </div>
+
+      <fieldset class="group" data-modes="intersection">
+        <legend>Grouping</legend>
+        <label class="check"><input type="checkbox" id="groupRoundabouts" checked> Count each roundabout as one intersection</label>
+        <label>Merge junctions linked by a road shorter than (m)
+          <input type="number" id="mergeMeters" min="0" max="300" value="50">
+        </label>
+        <p class="small muted">Groups the 2–4 junction points of a divided road into one. 0 = off.</p>
+      </fieldset>
 
       <div class="setting" data-modes="highway">
         <label class="check"><input type="checkbox" id="includeLinks" checked> Include ramps / slip roads (_link)</label>
@@ -93,7 +139,7 @@
         <button type="button" id="btnStop" disabled>Stop</button>
       </div>
       <div class="progress"><div id="progressBar"></div></div>
-      <p id="status" class="small muted">Ready.</p>
+      <p id="status" class="small muted" aria-live="polite">Ready.</p>
       <dl id="stats" class="stats"></dl>
     </section>
 
@@ -103,10 +149,10 @@
       <label>Map name
         <input type="text" id="mapName" value="Generated Locations">
       </label>
-      <label class="check"><input type="checkbox" id="pinPanoId"> Lock pano ID (fill top-level <code>panoId</code>)</label>
+      <label class="check"><input type="checkbox" id="pinPanoId"> Lock pano ID for every pin (top-level <code>panoId</code>)</label>
       <div class="btn-row">
         <button type="button" id="btnExport" class="primary">Export JSON</button>
-        <label class="btn" for="fileMap">Load JSON…</label>
+        <label class="btn" for="fileMap" tabindex="0">Load JSON…</label>
         <input type="file" id="fileMap" accept=".json,application/json" hidden>
         <button type="button" id="btnClearPins" class="ghost">Clear pins</button>
       </div>
@@ -115,7 +161,7 @@
 
     <footer class="small muted">
       <button type="button" id="btnKey" class="link">Change API key</button>
-      · Road data © OpenStreetMap contributors
+      · Roads © OpenStreetMap contributors · Borders: Natural Earth
     </footer>
   </aside>
 
@@ -124,8 +170,8 @@
 
     <div id="pinBadge" class="badge" aria-live="polite">
       <strong id="pinTotal">0</strong> <span>pins</span>
-      <span class="legend"><i class="dot official"></i><span id="pinOfficial">0</span></span>
-      <span class="legend"><i class="dot unofficial"></i><span id="pinUnofficial">0</span></span>
+      <span class="legend" title="Official"><i class="dot official"></i><span id="pinOfficial">0</span></span>
+      <span class="legend" title="Unofficial"><i class="dot unofficial"></i><span id="pinUnofficial">0</span></span>
     </div>
 
     <div id="drawBar" class="drawbar" hidden>
@@ -146,9 +192,23 @@
       </form>
     </div>
 
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
   </main>
 </div>
+
+<dialog id="countryDialog" class="dialog">
+  <form method="dialog" class="dialog-card">
+    <h2>Add countries</h2>
+    <input type="search" id="countrySearch" placeholder="Search name or code (e.g. TH)" autocomplete="off">
+    <div id="countryList" class="country-list"><p class="small muted">Loading borders…</p></div>
+    <p class="small muted"><span id="countryPicked">0</span> selected · each country becomes its own region</p>
+    <div class="btn-row">
+      <button type="submit" value="cancel" class="ghost">Cancel</button>
+      <button type="submit" value="add" id="countryAdd" class="primary">Add selected</button>
+    </div>
+  </form>
+</dialog>
+
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

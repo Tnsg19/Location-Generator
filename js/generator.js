@@ -2,6 +2,7 @@
 // Street View lookup function, so it can be unit-tested with a fake lookup.
 
 import { DupGrid, bearing, haversine, normHeading, shuffledIndices } from './geo.js';
+import { choosePano } from './dates.js';
 
 export const MODES = {
   road: {
@@ -43,12 +44,14 @@ export function makeCandidateSource(kind, { regionSet, sampler, intersections, r
     return () => ({ ...sampler.sample(rng), kind });
   }
   if (kind === 'intersection') {
-    const n = intersections ? intersections.length / 2 : 0;
+    // [lat, lng, radius] triplets — radius = half-size of a grouped junction (roundabout, divided road)
+    const n = intersections ? intersections.length / 3 : 0;
     if (!n) throw new Error('No intersections were found in this region.');
     const next = shuffledIndices(n, rng);
     return () => {
       const i = next();
-      return i < 0 ? null : { lat: intersections[2 * i], lng: intersections[2 * i + 1], kind };
+      if (i < 0) return null;
+      return { lat: intersections[3 * i], lng: intersections[3 * i + 1], extraRadius: intersections[3 * i + 2], kind };
     };
   }
   return () => {
@@ -71,13 +74,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Concurrent generation loop.
- * opts: { next, lookup, regionSet, target, dupMeters, radius, concurrency, accept,
- *         officialOnly, outdoorOnly, existing, headingMode, rng, signal,
+ * opts: { next, lookup, lookupById, regionSet, target, dupMeters, radius, concurrency, accept,
+ *         officialOnly, outdoorOnly, dateFilter, existing, headingMode, rng, signal,
  *         stallLimit, onPin, onProgress }
  */
 export async function runGenerator(opts) {
   const {
-    next, lookup, regionSet, target,
+    next, lookup, lookupById, regionSet, target, dateFilter = null,
     dupMeters = 1000, radius = 50, concurrency = 20,
     accept = 'official', officialOnly = true, outdoorOnly = false,
     existing = [], headingMode = 'road', rng = Math.random, signal,
@@ -93,7 +96,8 @@ export async function runGenerator(opts) {
 
   const stats = {
     found: 0, target, attempts: 0, calls: 0, hits: 0, noCoverage: 0,
-    dupSkipped: 0, wrongType: 0, outside: 0, errors: 0,
+    dupSkipped: 0, wrongType: 0, wrongDate: 0, olderImagery: 0, outside: 0, errors: 0,
+    historySeen: false,
     started: Date.now(), reason: '',
   };
   let sinceLastPin = 0;
@@ -127,8 +131,10 @@ export async function runGenerator(opts) {
       if (backoff) await sleep(backoff);
       let pano;
       stats.calls++;
+      // Grouped intersections (roundabouts, divided roads) are wider than one node: search further.
+      const r = radius + Math.min(150, c.extraRadius || 0);
       try {
-        pano = await lookup(c.lat, c.lng, radius, { officialOnly, outdoorOnly });
+        pano = await lookup(c.lat, c.lng, r, { officialOnly, outdoorOnly });
         backoff = 0;
         errorStreak = 0;
       } catch (err) {
@@ -146,6 +152,25 @@ export async function runGenerator(opts) {
       // 3) Type filter (official vs unofficial).
       const ok = accept === 'any' || (accept === 'official' ? pano.official : !pano.official);
       if (!ok) { stats.wrongType++; onProgress(stats); continue; }
+
+      // 3b) Date filter: keep the current panorama, swap to older imagery, or reject.
+      let locked = false;
+      if (dateFilter && dateFilter.mode !== 'any') {
+        if (pano.history) stats.historySeen = true;
+        const pick = choosePano(pano, dateFilter);
+        if (!pick) { stats.wrongDate++; onProgress(stats); continue; }
+        if (pick.panoId !== pano.panoId) {
+          if (seenPanos.has(pick.panoId) || !lookupById) { stats.dupSkipped++; onProgress(stats); continue; }
+          seenPanos.add(pano.panoId); // don't come back to this spot via its current pano
+          let older;
+          stats.calls++;
+          try { older = await lookupById(pick.panoId); } catch { older = null; stats.errors++; }
+          if (!older) { stats.wrongDate++; onProgress(stats); continue; }
+          pano = { ...older, panoDate: pick.panoDate || older.panoDate, links: older.links.length ? older.links : pano.links };
+          locked = true;
+          stats.olderImagery++;
+        }
+      }
 
       // 4) Post-filter on the pano's real position (snapping can move it ~radius metres).
       if (seenPanos.has(pano.panoId) || grid.has(pano.lat, pano.lng)) {
@@ -165,6 +190,7 @@ export async function runGenerator(opts) {
         panoId: pano.panoId,
         panoDate: pano.panoDate,
         official: pano.official,
+        locked,
       });
       onProgress(stats);
     }

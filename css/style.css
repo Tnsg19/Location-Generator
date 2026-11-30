@@ -175,19 +175,50 @@ button.icon { padding: 2px 7px; font-size: 12px; background: transparent; }
 .chip input:checked + span { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
 .chip input:focus-visible + span { outline: 2px solid var(--accent); }
 
-.region-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.region-list li {
-  display: grid;
-  grid-template-columns: auto 1fr auto auto;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 6px 5px 10px;
+.region-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.region {
+  --c: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 8px 8px 10px;
   border: 1px solid var(--line);
+  border-left: 3px solid var(--c);
   border-radius: 8px;
   background: var(--panel);
 }
-.region-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--accent); opacity: 0.8; }
+.region.exclude { --c: var(--danger); }
+.region.off { --c: var(--muted); opacity: 0.7; }
+.region .row1 { display: flex; align-items: center; gap: 8px; }
+.region .row1 input[type="checkbox"] { accent-color: var(--c); margin: 0; }
+.region .row1 .name {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  border-color: transparent;
+  background: transparent;
+  font-weight: 600;
+}
+.region .row1 .name:hover, .region .row1 .name:focus { border-color: var(--line); background: var(--panel); }
+.region .row2 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.region .row2 .area { margin-right: auto; font-variant-numeric: tabular-nums; }
+.region .row2 select, .region .row2 input { width: auto; padding: 3px 6px; font-size: 12px; }
+.region .row2 .count { width: 86px; display: none; }
+body.per-region .region .row2 .count { display: inline-block; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--c); flex: none; }
+button.small-btn { padding: 3px 9px; font-size: 12px; }
+
+fieldset.group {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px 10px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+fieldset.group legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 
 .progress { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; }
 #progressBar { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
@@ -278,6 +309,55 @@ body.running .badge strong { color: var(--accent); }
   z-index: 6;
 }
 .toast.error { background: var(--danger); color: #fff; }
+
+dialog.dialog {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+}
+dialog.dialog::backdrop { background: rgba(10, 15, 22, 0.45); }
+.dialog-card {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: calc(100dvh - 48px);
+}
+.dialog-card h2 { margin: 0; font-size: 17px; }
+.dialog-card input[type="search"] {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%;
+}
+.dialog-card .btn-row { justify-content: flex-end; }
+.country-list {
+  overflow-y: auto;
+  min-height: 160px;
+  max-height: 46dvh;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+}
+.country {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13.5px;
+}
+.country:hover { background: var(--card); }
+.country input { accent-color: var(--accent); margin: 0; }
+.country span { flex: 1; }
+.country small { color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .pin-info { display: flex; flex-direction: column; gap: 4px; font: 13px/1.4 system-ui, sans-serif; color: #121820; max-width: 260px; }
 .pin-info .btn-row { margin-top: 4px; }

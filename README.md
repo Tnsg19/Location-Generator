@@ -1,14 +1,47 @@
 # Location Generator
 
-A browser tool that generates random Street View locations inside a region you draw,
+**Live:** https://tnsg19.github.io/Location-Generator/
+
+A browser tool that generates random Street View locations inside regions you choose,
 then exports them as map-making.app / GeoGuessr `customCoordinates` JSON.
 
-**Modes:** along roads · intersections · highways/motorways · unofficial Street View · all Street View (incl. unofficial)
-**Options:** duplicate range (default 1 km) · pin count · search radius · parallel requests · road types · heading
+- **Regions:**
+  - Sources: rectangle, polygon, circle, current view, country picker, or GeoJSON import.
+  - Each region can be set to include or exclude, switched on or off, renamed, and edited.
+  - Pins are spread by area, or set per region.
+  - Regions can be saved to and loaded from a GeoJSON file.
+- **Modes:**
+  - Along roads
+  - Intersections: every junction counts; a roundabout or a divided-road crossing counts as one.
+  - Highways / motorways
+  - Unofficial Street View
+  - Any Street View, including unofficial
+- **Panorama date:**
+  - Any date
+  - Latest imagery only
+  - A date range such as 2016–2022, optionally using older imagery at each spot
+- **Options:** duplicate range (default 1 km), pin count, search radius, parallel requests, road types, heading, size limit for downloading road data.
 
-See [ALGORITHM.md](ALGORITHM.md) for how the generator works and why it is fast.
+See [ALGORITHM.md](ALGORITHM.md) for how it works and why it is fast.
 
-## Run
+## Google Maps API key
+
+1. In Google Cloud Console, enable **Maps JavaScript API** for a project with billing set up.
+2. Create an API key. Under *Application restrictions → Websites*, add:
+   - `https://tnsg19.github.io/*`
+   - `http://localhost:8080/*` (for running it locally)
+3. Open the page and paste the key. It is stored only in that browser's `localStorage`.
+   You can also pass it once as `?key=...`.
+
+## Hosting (GitHub Pages)
+
+`.github/workflows/pages.yml` runs the tests and publishes `index.html`, `css/` and `js/`
+on every push to `claude/gifted-gauss-b7kzfl` or `main`.
+
+One-time setup: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+After that, re-run the workflow or push a commit.
+
+## Run locally
 
 It is a static page with no build step. ES modules and Web Workers need `http://`, not `file://`:
 
@@ -17,33 +50,26 @@ npm start            # or: python3 -m http.server 8080
 # open http://localhost:8080
 ```
 
-It also works as-is on GitHub Pages or any static host.
-
-## Google Maps API key
-
-1. In Google Cloud Console, enable **Maps JavaScript API**.
-2. Create an API key and restrict it to **HTTP referrers**: your site and `localhost`.
-3. Paste the key into the page. It is stored only in that browser's `localStorage`.
-   You can also pass it once as `?key=...`.
-
 ## Data sources
 
 - **Google Maps JavaScript API.** Provides the map and `StreetViewService.getPanorama`, which finds and checks coverage.
-- **OpenStreetMap via Overpass API.** Provides road geometry and intersections for the road,
-  intersection and highway modes. Data © OpenStreetMap contributors (ODbL).
-  The public Overpass servers are shared, so very large downloads may be slow or rate-limited.
+- **OpenStreetMap via Overpass API.** Provides roads and junctions for the road, intersection and
+  highway modes. © OpenStreetMap contributors (ODbL). The public Overpass servers are shared,
+  so very large downloads may be slow or rate-limited.
+- **Natural Earth** 1:50m country borders (public domain), loaded from jsDelivr when the country picker opens.
 
 ## Layout
 
 ```
 index.html          page
 css/style.css       styles (light/dark, phone layout)
-js/app.js           UI: map, drawing, settings, run, export
+js/app.js           UI: map, regions, country picker, settings, runs, export
 js/generator.js     generation loop + per-mode candidate sources
-js/geo.js           geometry: region index, sampling, duplicate grid
-js/osm-core.js      Overpass query + intersection/segment extraction
-js/osm-worker.js    Web Worker wrapper for the OSM download
-js/streetview.js    getPanorama wrapper, official/unofficial check
+js/geo.js           geometry: region index, include/exclude, sampling, duplicate grid, GeoJSON
+js/osm-core.js      Overpass query, junction detection and grouping
+js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
+js/dates.js         panorama date filter
+js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
 js/export.js        JSON import/export
 tests/              node --test (no browser or network needed)
 ```
