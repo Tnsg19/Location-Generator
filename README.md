@@ -6,9 +6,11 @@ A browser tool that generates random Street View locations inside regions you ch
 then exports them as map-making.app / GeoGuessr `customCoordinates` JSON.
 
 - **Regions:**
-  - Sources: rectangle, polygon, circle, current view, country picker, GeoJSON import, or a pasted
+  - Sources: rectangle, polygon, circle, current view, country picker, **Thai area picker** (all 77 provinces,
+    928 districts and 7,425 subdistricts, official outlines, search in English or Thai), GeoJSON import, or a pasted
     **Google Maps link** (e.g. a district's page): the page lists the areas at that place, with the one
-    the link names pre-selected, and adds its outline (from OpenStreetMap, since Google doesn't publish boundary shapes).
+    the link names pre-selected, and adds its outline: official Thai data for places in Thailand, OpenStreetMap
+    elsewhere (Google doesn't publish boundary shapes).
   - Each region can be set to include or exclude, switched on or off, renamed, and edited.
   - Pins are spread by area, or set per region.
   - Regions can be saved to and loaded from a GeoJSON file.
@@ -60,6 +62,10 @@ npm start            # or: python3 -m http.server 8080
   so very large downloads may be slow or rate-limited. Downloaded tiles are saved in the browser
   for 30 days, so an area is downloaded once. "Clear saved roads" in the footer removes them.
 - **Natural Earth** 1:50m country borders (public domain), loaded from jsDelivr when the country picker opens.
+- **Thailand – Subnational Administrative Boundaries** (Royal Thai Survey Department / UN OCHA, HDX),
+  CC BY-IGO 3.0: province, district and subdistrict outlines in [`data/th/`](data/th/README.md), simplified
+  and split per province by `tools/build-thai-boundaries.py`. Served with the site, so it works even
+  when the OpenStreetMap servers are down.
 
 ## Layout
 
@@ -74,9 +80,12 @@ js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downlo
 js/boundary.js      Google Maps / OSM link → area list → stitched outline
 js/pin-layer.js     all pins drawn on one canvas overlay (fast with 10,000+ pins)
 js/tile-cache.js    OpenStreetMap road tiles saved on this device (IndexedDB, 30 days)
+js/thai.js          official Thai province/district/subdistrict outlines (data/th/)
 js/dates.js         panorama date filter
 js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
 js/export.js        JSON import/export
+data/th/            Thai boundaries, one file per province (see data/th/README.md)
+tools/              build-thai-boundaries.py (regenerates data/th/)
 tests/              node --test (no browser or network needed)
 ```
 

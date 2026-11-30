@@ -36,6 +36,17 @@ A run stops on the first of these: target reached; Stop pressed; all candidates 
 (intersection mode); 5,000 attempts in a row without a new pin (the region is full at this
 duplicate range); 40 API errors in a row.
 
+### Thai areas (official outlines)
+`data/th/` holds every Thai province, district and subdistrict from the Royal Thai Survey
+Department dataset (UN OCHA / HDX, CC BY-IGO), built by `tools/build-thai-boundaries.py`:
+- **Simplified** with `shapely.coverage_simplify` (~40 m for subdistricts). It keeps shared borders
+  identical, so the subdistricts of each province still add up to the province within 0.02%.
+- **Encoded** as Google polylines: 15.8 M vertices became 9.2 MB, or 6.1 MB as served compressed.
+- **Split** into an index (all 8,430 names and boxes, 757 KB) plus one file per province (15–330 KB),
+  so a lookup loads only the province it needs.
+- **Finding the areas at a point**: box test over the index, then exact point-in-polygon on the
+  few candidates, about 40 ms.
+
 ### Regions from a Google Maps link
 Google has no API that returns boundary shapes, so the link is used only for **what** and **where**:
 
@@ -43,10 +54,15 @@ Google has no API that returns boundary shapes, so the link is used only for **w
    location from `!3d<lat>!4d<lng>` (or the `@lat,lng,zoom` centre, or `?q=lat,lng`).
    OpenStreetMap relation/way links and plain `lat, lng` also work. Short `maps.app.goo.gl`
    links cannot be expanded from a web page; the user is asked for the full link.
-2. **List the areas containing that point** with one Overpass `is_in` query: country,
-   province, district, subdistrict, national parks. Timezones and similar are dropped.
+2. **List the areas containing that point**. Two sources run at the same time:
+   - the official Thai data, when the point is in Thailand;
+   - one OpenStreetMap `is_in` query, giving country, province, district, subdistrict and
+     national parks (timezones and similar are dropped).
+   In Thailand, OSM's provinces, districts and subdistricts are dropped as duplicates (often
+   incomplete ones) of the official set. If OSM is down, the Thai results still work.
 3. **Rank** them. The area whose name matches the link is first and marked. Matching ignores
    accents and words like "District", "Province" and "Amphoe", and compares whole words, so
+   "Phran Kratai District" picks the district over its same-named subdistrict, and
    "Tai" (Thailand in some language) does not match "Phran Kra**tai**". The rest follow from
    most to least specific. If the link has a zoom level, a last option adds the
    approximate rectangle that the link showed.

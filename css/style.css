@@ -209,6 +209,8 @@ body.per-region .region .row2 .count { display: inline-block; }
 button.small-btn { padding: 3px 9px; font-size: 12px; }
 
 .link-row { display: flex; gap: 6px; margin: 0; }
+.link-row select { width: auto; flex: none; }
+footer a { color: var(--accent); }
 .link-row input {
   flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--text); background: var(--panel);
   border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;

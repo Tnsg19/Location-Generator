@@ -152,6 +152,31 @@ export function nameScore(tags, linkName) {
   return best;
 }
 
+/**
+ * Which admin level the link's place name says it is (OSM admin_level scale), if any:
+ * "Phran Kratai District" → 6, "Makham Sung Subdistrict" / "ตำบล…" → 8, "… Province" → 4.
+ * Needed because a district and one of its subdistricts often share a name.
+ */
+export function levelHint(linkName) {
+  const first = String(linkName || '').split(',')[0];
+  if (/\b(sub-?district|tambon|khwaeng)\b|^(ตำบล|แขวง)/i.test(first)) return 8;
+  if (/\b(district|amphoe|amphur|khet)\b|^(อำเภอ|เขต)/i.test(first)) return 6;
+  if (/\b(province|changwat)\b|^จังหวัด/i.test(first)) return 4;
+  return 0;
+}
+
+/** Final order of chooser options: name match, the level the link names, official data, containment, most specific. */
+export function sortOptions(opts, hint = 0) {
+  const hinted = (o) => (hint && o.level === hint ? 1 : 0);
+  return opts.sort((a, b) =>
+    b.score - a.score ||
+    hinted(b) - hinted(a) ||
+    Number(b.kind === 'thai') - Number(a.kind === 'thai') ||
+    Number(b.contains !== false) - Number(a.contains !== false) ||
+    b.level - a.level ||
+    a.name.localeCompare(b.name));
+}
+
 const LEVELS = {
   2: 'Country', 3: 'Region', 4: 'Province / state', 5: 'Region', 6: 'District / county', 7: 'District',
   8: 'Subdistrict / municipality', 9: 'Ward', 10: 'Neighbourhood', 11: 'Neighbourhood',

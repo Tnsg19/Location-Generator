@@ -8,7 +8,10 @@ import { MODES, makeCandidateSource, runGenerator } from './generator.js';
 import { createStreetView } from './streetview.js';
 import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
-import { parseMapsLink, lookupBoundaries, findNamedNearby, fetchBoundaryParts, viewRect } from './boundary.js';
+import {
+  parseMapsLink, lookupBoundaries, findNamedNearby, fetchBoundaryParts, viewRect, nameScore, levelHint, sortOptions,
+} from './boundary.js';
+import { createThaiData, LEVEL_NAME as THAI_LEVEL, regionName as thaiRegionName } from './thai.js';
 import { createPinLayer } from './pin-layer.js';
 import { openTileCache } from './tile-cache.js';
 import { loadGoogleMaps } from './maps-loader.js';
@@ -465,6 +468,21 @@ $('countryDialog').addEventListener('close', () => {
 
 /* ------------------------------------------------- link → area outline */
 
+S.thai = createThaiData();
+const THAI_TO_OSM_LEVEL = { 1: 4, 2: 6, 3: 8 };
+
+async function thaiOption(u, linkName) {
+  const idx = await S.thai.index();
+  return {
+    kind: 'thai', code: u.code,
+    name: thaiRegionName(u, u.parent && idx.byCode.get(u.parent)), local: u.th,
+    label: `${THAI_LEVEL[u.level]} · official Thai data`,
+    level: THAI_TO_OSM_LEVEL[u.level],
+    score: nameScore({ name: u.th, 'name:en': u.en }, linkName),
+    contains: true,
+  };
+}
+
 function linkStatus(text) {
   $('linkStatus').hidden = !text;
   $('linkStatus').textContent = text || '';
@@ -487,7 +505,7 @@ function renderBoundaryList() {
     `${info.name ? `“${info.name}” · ` : ''}areas at ${info.lat.toFixed(5)}, ${info.lng.toFixed(5)}`;
   $('boundaryNote').hidden = matched;
   $('boundaryNote').textContent = matched ? '' :
-    `OpenStreetMap has no outline named “${place}” here (it may not be mapped yet). ` +
+    `No outline named “${place}” was found here (OpenStreetMap may not have mapped it yet). ` +
     'The areas below contain the place but are larger. For just this place, use the map view from the link, or draw it with Polygon.';
   $('boundaryAdd').disabled = !matched;
   $('boundaryList').replaceChildren(...S.boundaryOptions.map((o, i) => {
@@ -516,7 +534,20 @@ $('linkForm').addEventListener('submit', async (e) => {
       return;
     }
     linkStatus('Finding the areas at this place…');
-    let opts = (await lookupBoundaries(info.lat, info.lng, info.name)).map((c) => ({ ...c, kind: 'osm' }));
+    // Official Thai outlines (served with this site) and OpenStreetMap, side by side.
+    const [osmRes, thaiRes] = await Promise.allSettled([
+      lookupBoundaries(info.lat, info.lng, info.name),
+      S.thai.areasAt(info.lat, info.lng),
+    ]);
+    const thaiOpts = thaiRes.status === 'fulfilled' ? await Promise.all(thaiRes.value.map((u) => thaiOption(u, info.name))) : [];
+    if (osmRes.status === 'rejected' && !thaiOpts.length) throw osmRes.reason;
+    let osmOpts = osmRes.status === 'fulfilled'
+      ? osmRes.value.map((c) => ({ ...c, kind: 'osm', label: `${c.label} · OpenStreetMap` }))
+      : [];
+    // In Thailand the official data has every province, district and subdistrict:
+    // OSM's copies of those levels would only be duplicates (often incomplete ones).
+    if (thaiOpts.length) osmOpts = osmOpts.filter((o) => !(o.tags?.boundary === 'administrative' && [4, 6, 8].includes(o.level)));
+    let opts = sortOptions([...thaiOpts, ...osmOpts], levelHint(info.name));
     if (info.name && !opts.some((o) => o.score >= 2)) {
       // OSM's outline of the place may not contain Google's pin: look for the name nearby.
       linkStatus(`No area named “${info.name.split(',')[0].trim()}” contains the pin — searching nearby…`);
@@ -557,6 +588,9 @@ $('boundaryDialog').addEventListener('close', async () => {
     if (o.kind === 'view') {
       addRegion([[o.rect]], { name: S.linkInfo.name ? `${S.linkInfo.name.split(',')[0]} (view)` : 'Linked view' });
       linkStatus('');
+    } else if (o.kind === 'thai') {
+      addRegion(await S.thai.parts(o.code), { name: o.name });
+      linkStatus('');
     } else {
       await addOutline(o.type, o.id, o.name);
     }
@@ -566,6 +600,60 @@ $('boundaryDialog').addEventListener('close', async () => {
     toast(`Couldn't add the outline: ${err.message}`, 'error');
   } finally {
     $('btnLink').disabled = false;
+  }
+});
+
+/* ------------------------------------------------------- Thai area picker */
+
+let thaiSeq = 0;
+async function renderThaiList() {
+  const my = ++thaiSeq;
+  try {
+    const items = await S.thai.search($('thaiSearch').value, { level: Number($('thaiLevel').value) });
+    const rows = await Promise.all(items.map(async (u) => ({ u, where: await S.thai.where(u) })));
+    if (my !== thaiSeq) return; // a newer search already rendered
+    $('thaiList').replaceChildren(...rows.map(({ u, where }) => {
+      const box = el('input', { type: 'checkbox', checked: S.thaiPick.has(u.code) });
+      box.onchange = () => {
+        if (box.checked) S.thaiPick.set(u.code, u); else S.thaiPick.delete(u.code);
+        $('thaiPicked').textContent = S.thaiPick.size;
+      };
+      const names = el('span', { className: 'pick-name' }, [
+        el('span', { textContent: u.en }),
+        el('small', { className: 'sub', textContent: [u.th, where].filter(Boolean).join(' · ') }),
+      ]);
+      return el('label', { className: 'country' }, [box, names, el('small', { textContent: THAI_LEVEL[u.level] })]);
+    }));
+    if (!rows.length) $('thaiList').replaceChildren(el('p', { className: 'small muted', textContent: 'No match.' }));
+  } catch (err) {
+    if (my === thaiSeq) $('thaiList').replaceChildren(el('p', { className: 'error small', textContent: `Could not load the Thai areas (${err.message}).` }));
+  }
+}
+
+$('btnThai').onclick = () => {
+  if (!S.map) return showKeyOverlay();
+  S.thaiPick = new Map();
+  $('thaiPicked').textContent = '0';
+  $('thaiSearch').value = '';
+  $('thaiDialog').returnValue = '';
+  $('thaiDialog').showModal();
+  renderThaiList();
+};
+$('thaiSearch').addEventListener('input', renderThaiList);
+$('thaiSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+$('thaiLevel').addEventListener('change', renderThaiList);
+$('thaiDialog').addEventListener('close', async () => {
+  if ($('thaiDialog').returnValue !== 'add' || !S.thaiPick?.size) return;
+  try {
+    const idx = await S.thai.index();
+    const added = [];
+    for (const u of S.thaiPick.values()) {
+      added.push(addRegion(await S.thai.parts(u.code), { name: thaiRegionName(u, u.parent && idx.byCode.get(u.parent)), fit: false, save: false }));
+    }
+    regionsChanged();
+    fitRegions(added);
+  } catch (err) {
+    toast(`Couldn't add the Thai areas: ${err.message}`, 'error');
   }
 });
 

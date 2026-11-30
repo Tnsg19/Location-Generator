@@ -24,6 +24,7 @@
         <button type="button" id="btnCircle">Circle</button>
         <button type="button" id="btnView">Current view</button>
         <button type="button" id="btnCountry">Country…</button>
+        <button type="button" id="btnThai">Thai area…</button>
         <label class="btn" for="fileGeo" tabindex="0">GeoJSON…</label>
         <input type="file" id="fileGeo" accept=".json,.geojson,application/json,application/geo+json" hidden>
       </div>
@@ -168,6 +169,7 @@
       <button type="button" id="btnKey" class="link">Change API key</button>
       <span id="clearRoadsWrap" hidden>· <button type="button" id="btnClearRoads" class="link">Clear saved roads</button></span>
       · Roads © OpenStreetMap contributors · Borders: Natural Earth
+      · Thai boundaries: Royal Thai Survey Department / UN OCHA (<a href="https://data.humdata.org/dataset/cod-ab-tha" target="_blank" rel="noopener">CC BY-IGO</a>)
     </footer>
   </aside>
 
@@ -221,10 +223,31 @@
     <p id="boundaryFor" class="small muted"></p>
     <p id="boundaryNote" class="small warn" hidden></p>
     <div id="boundaryList" class="country-list"></div>
-    <p class="small muted">Outlines from OpenStreetMap (Google doesn't publish boundary shapes).</p>
+    <p class="small muted">Outlines: official Thai data (Thailand) or OpenStreetMap. Google doesn't publish boundary shapes.</p>
     <div class="btn-row">
       <button type="submit" value="cancel" class="ghost">Cancel</button>
       <button type="submit" value="add" id="boundaryAdd" class="primary">Add region</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="thaiDialog" class="dialog">
+  <form method="dialog" class="dialog-card">
+    <h2>Add Thai areas</h2>
+    <div class="link-row">
+      <input type="search" id="thaiSearch" placeholder="Search in English or Thai, e.g. Makham Sung / มะขามสูง" autocomplete="off" aria-label="Search Thai areas">
+      <select id="thaiLevel" aria-label="Level">
+        <option value="0">All levels</option>
+        <option value="1">Provinces</option>
+        <option value="2">Districts</option>
+        <option value="3">Subdistricts</option>
+      </select>
+    </div>
+    <div id="thaiList" class="country-list"><p class="small muted">Loading…</p></div>
+    <p class="small muted"><span id="thaiPicked">0</span> selected · official outlines: Royal Thai Survey Department / UN OCHA</p>
+    <div class="btn-row">
+      <button type="submit" value="cancel" class="ghost">Cancel</button>
+      <button type="submit" value="add" class="primary">Add selected</button>
     </div>
   </form>
 </dialog>
