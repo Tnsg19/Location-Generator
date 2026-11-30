@@ -57,7 +57,8 @@ npm start            # or: python3 -m http.server 8080
 - **Google Maps JavaScript API.** Provides the map and `StreetViewService.getPanorama`, which finds and checks coverage.
 - **OpenStreetMap via Overpass API.** Provides roads and junctions for the road, intersection and
   highway modes. © OpenStreetMap contributors (ODbL). The public Overpass servers are shared,
-  so very large downloads may be slow or rate-limited.
+  so very large downloads may be slow or rate-limited. Downloaded tiles are saved in the browser
+  for 30 days, so an area is downloaded once. "Clear saved roads" in the footer removes them.
 - **Natural Earth** 1:50m country borders (public domain), loaded from jsDelivr when the country picker opens.
 
 ## Layout
@@ -72,6 +73,7 @@ js/osm-core.js      Overpass query, junction detection and grouping
 js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
 js/boundary.js      Google Maps / OSM link → area list → stitched outline
 js/pin-layer.js     all pins drawn on one canvas overlay (fast with 10,000+ pins)
+js/tile-cache.js    OpenStreetMap road tiles saved on this device (IndexedDB, 30 days)
 js/dates.js         panorama date filter
 js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
 js/export.js        JSON import/export

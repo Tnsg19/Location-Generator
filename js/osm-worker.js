@@ -8,14 +8,17 @@
 
 import { RegionSet } from './geo.js';
 import { downloadRoads } from './osm-core.js';
+import { openTileCache } from './tile-cache.js';
 
-const cache = new Map();
+const cache = new Map(); // finished downloads in memory (last 3), for instant regrouping
+const tiles = openTileCache(); // individual tiles saved on this device (IndexedDB)
 
 async function download(data) {
   const { id, regions, regex, tileDeg, wantSegments, wantIntersections, endpoints } = data;
   return downloadRoads({
     regionSet: RegionSet.fromTransfer(regions), regex, tileDeg, wantSegments, wantIntersections, endpoints,
     onProgress: (p) => self.postMessage({ id, type: 'progress', ...p }),
+    cache: tiles,
   });
 }
 

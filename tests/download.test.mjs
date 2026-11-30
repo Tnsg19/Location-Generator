@@ -47,7 +47,7 @@ test('heavy tiles are split into smaller tiles and all roads still arrive', asyn
   const rs = new RegionSet([new Region([[[0, 0], [0, 1], [1, 1], [1, 0]]])]);
   const seen = [];
   const fetcher = async (query) => {
-    const [s, w, n, e] = /\(([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+)\);out/.exec(query).slice(1).map(Number);
+    const [s, w, n, e] = /\(([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+)\)(?:->\.a)?;/.exec(query).slice(1).map(Number);
     if (n - s > 0.3) throw Object.assign(new Error('too heavy'), { heavy: true });
     seen.push([s, w]);
     const id = Math.round(s * 1000) * 10000 + Math.round(w * 1000);
@@ -93,4 +93,100 @@ test('regions sharing a grid square both get their full area downloaded', async 
     }
     assert.equal(missed, 0, `${missed} of 4000 points in the regions fall outside every download tile`);
   }
+});
+
+/* ---------------------------------------------------------------- saved tiles */
+
+import { toCompact, compactToWays, elementsToWays, OsmAccumulator } from '../js/osm-core.js';
+
+/** In-memory stand-in for tile-cache.js (same contract). */
+function memoryCache() {
+  const data = new Map(), split = new Set();
+  const key = (r, t) => `${r}|${t.join(',')}`;
+  return {
+    data, split,
+    async get(r, t) {
+      if (split.has(key(r, t))) return 'split';
+      for (const [k, v] of data) {
+        const [rr, bb] = k.split('|');
+        const b = bb.split(',').map(Number);
+        if (rr === r && b[0] <= t[0] && b[1] <= t[1] && b[2] >= t[2] && b[3] >= t[3]) return v;
+      }
+      return null;
+    },
+    async put(r, t, c) { data.set(key(r, t), c); },
+    async markSplit(r, t) { split.add(key(r, t)); },
+  };
+}
+
+test('compact format round-trips ways exactly (ids, 1e-7° coordinates, roundabout/one-way flags)', () => {
+  const els = [
+    { type: 'way', id: 11, nodes: [1, 2, 3], geometry: [{ lat: 16.7399494, lon: 99.5006143 }, { lat: 16.74, lon: 99.501 }, { lat: -33.8688, lon: 151.2093 }], tags: { junction: 'roundabout' } },
+    { type: 'way', id: 9876543210, nodes: [3, 4], geometry: [{ lat: -33.8688, lon: 151.2093 }, { lat: 0, lon: -179.9999999 }], tags: { oneway: '-1' } },
+  ];
+  const ways = elementsToWays(els);
+  const back = compactToWays(toCompact(ways));
+  assert.equal(back.length, 2);
+  back.forEach((w, i) => {
+    assert.equal(w.id, ways[i].id);
+    assert.deepEqual([...w.ids], ways[i].ids);
+    assert.deepEqual([...w.lat], ways[i].lat);
+    assert.deepEqual([...w.lng], ways[i].lng);
+    assert.equal(w.ow, ways[i].ow);
+    assert.equal(w.rb, ways[i].rb);
+  });
+  assert.equal(back[0].rb, true);
+  assert.equal(back[1].ow, -1);
+});
+
+test('saved tiles: second run downloads nothing; a failed run resumes where it stopped', async () => {
+  const rs = new RegionSet([new Region([[[0, 0], [0, 1], [1, 1], [1, 0]]])]);
+  const cache = memoryCache();
+  let calls = 0, failAfter = Infinity;
+  const fetcher = async (query) => {
+    const [s, w] = /\(([-\d.]+),([-\d.]+),/.exec(query).slice(1).map(Number);
+    if (calls++ >= failAfter) throw new Error('all OpenStreetMap servers failed (last: x answered HTTP 502)');
+    return { elements: [{ type: 'way', id: Math.round(s * 1e4) * 1e5 + Math.round(w * 1e4), nodes: [1, 2],
+      geometry: [{ lat: s + 0.01, lon: w + 0.01 }, { lat: s + 0.02, lon: w + 0.02 }] }] };
+  };
+  const run = () => downloadRoads({ regionSet: rs, regex: '^(primary)$', tileDeg: 0.25, wantSegments: true, endpoints: EP, fetcher, cache });
+
+  // first run: dies after 5 of 16 tiles (tiles of 0.25° → 16; MIN split stops at 0.0625 so make it fail hard)
+  failAfter = 5;
+  await assert.rejects(run());
+  const savedAfterFailure = cache.data.size;
+  assert.ok(savedAfterFailure >= 5, `${savedAfterFailure} tiles saved before the failure`);
+
+  // second run: only the missing tiles are fetched
+  failAfter = Infinity;
+  calls = 0;
+  const acc = await run();
+  assert.equal(acc.wayCount, 16);
+  assert.equal(calls, 16 - savedAfterFailure);
+
+  // third run: everything comes from the saved tiles
+  calls = 0;
+  const progress = [];
+  const acc3 = await downloadRoads({ regionSet: rs, regex: '^(primary)$', tileDeg: 0.25, wantSegments: true, endpoints: EP, fetcher, cache, onProgress: (p) => progress.push(p) });
+  assert.equal(calls, 0);
+  assert.equal(acc3.wayCount, 16);
+  assert.equal(progress[progress.length - 1].cached, 16);
+});
+
+test('a remembered split skips the heavy tile next time', async () => {
+  const rs = new RegionSet([new Region([[[0, 0], [0, 1], [1, 1], [1, 0]]])]);
+  const cache = memoryCache();
+  const queried = [];
+  const fetcher = async (query) => {
+    const [s, w, n] = /\(([-\d.]+),([-\d.]+),([-\d.]+),/.exec(query).slice(1).map(Number);
+    queried.push(n - s);
+    if (n - s > 0.6) throw Object.assign(new Error('too heavy'), { heavy: true });
+    return { elements: [{ type: 'way', id: Math.round(s * 100) * 1000 + Math.round(w * 100), nodes: [1, 2], geometry: [{ lat: s + 0.1, lon: w + 0.1 }, { lat: s + 0.2, lon: w + 0.2 }] }] };
+  };
+  await downloadRoads({ regionSet: rs, regex: 'r', tileDeg: 1, wantSegments: true, endpoints: EP, fetcher, cache });
+  assert.equal(queried.filter((d) => d > 0.6).length, 1); // first run tried the 1° tile once
+  queried.length = 0;
+  const acc = await downloadRoads({ regionSet: rs, regex: 'r', tileDeg: 1, wantSegments: true, endpoints: EP, fetcher, cache });
+  assert.equal(queried.length, 0); // second run: split remembered, quarters all saved
+  assert.equal(acc.wayCount, 4);
 });

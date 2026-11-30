@@ -10,6 +10,7 @@ import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
 import { parseMapsLink, lookupBoundaries, fetchBoundaryParts, viewRect } from './boundary.js';
 import { createPinLayer } from './pin-layer.js';
+import { openTileCache } from './tile-cache.js';
 import { loadGoogleMaps } from './maps-loader.js';
 
 const COUNTRY_URL =
@@ -162,6 +163,24 @@ $('keyForm').addEventListener('submit', (e) => {
   else { $('keyOverlay').hidden = true; boot(); }
 });
 $('btnKey').addEventListener('click', () => showKeyOverlay());
+
+const tileCache = openTileCache();
+async function updateSavedRoads() {
+  const s = await tileCache?.stats().catch(() => null);
+  $('clearRoadsWrap').hidden = !s || !s.tiles;
+  if (s?.tiles) $('btnClearRoads').textContent = `Clear saved roads (${s.tiles} tiles, ${(s.bytes / 1e6).toFixed(1)} MB)`;
+}
+$('btnClearRoads').addEventListener('click', async () => {
+  if (!confirm('Delete the OpenStreetMap road tiles saved on this device? They will be downloaded again when needed.')) return;
+  await tileCache?.clear().catch(() => {});
+  S.worker?.terminate(); // its in-memory copy too
+  S.worker = null;
+  S.downloaded.clear();
+  S.osmCache.clear();
+  updateSavedRoads();
+  toast('Saved road data cleared.');
+});
+updateSavedRoads();
 
 async function initMap(g) {
   const [maps, sv] = await Promise.all([g.maps.importLibrary('maps'), g.maps.importLibrary('streetView')]);
@@ -715,7 +734,8 @@ function runOsmWorker(msg, signal, onProgress) {
       if (data.id !== id) return;
       if (data.type === 'progress') return onProgress(data);
       cleanup();
-      if (data.type === 'done') resolve(data); else reject(new Error(`OpenStreetMap download failed: ${data.message}`));
+      if (data.type === 'done') resolve(data);
+      else reject(new Error(`OpenStreetMap download failed: ${data.message}. Tiles already downloaded are saved — press Generate to continue from there.`));
     };
     const onErr = (e) => { cleanup(); kill(); reject(new Error(e.message || 'OSM worker failed')); };
     const abort = () => { cleanup(); kill(); reject(new DOMException('Aborted', 'AbortError')); };
@@ -739,7 +759,7 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
   const nTiles = tileBBoxes(rs, tileDeg).length;
   if (!S.downloaded.has(dataKey) && nTiles > TILE_WARN) {
     const tip = mode === 'road' ? '\n\nTip: "Coverage snap" road data needs no download.' : '';
-    if (!confirm(`${prefix}this region needs ${nTiles} OpenStreetMap requests and may take several minutes. Continue?${tip}`)) {
+    if (!confirm(`${prefix}this region needs up to ${nTiles} OpenStreetMap requests and may take several minutes (tiles saved on this device load instantly). Continue?${tip}`)) {
       throw new DOMException('Aborted', 'AbortError');
     }
   }
@@ -747,8 +767,9 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
   const t0 = Date.now();
   let last = { done: 0, total: nTiles, ways: 0 };
   const show = () => setStatus(
-    `${prefix}Downloading OpenStreetMap roads… ${last.done}/${last.total} tiles · ` +
-    `${last.ways.toLocaleString()} roads · ${Math.round((Date.now() - t0) / 1000)} s`,
+    `${prefix}Downloading OpenStreetMap roads… ${last.done}/${last.total} tiles` +
+    `${last.cached ? ` (${last.cached} saved on this device)` : ''} · ` +
+    `${last.ways.toLocaleString()} roads · ${((last.bytes || 0) / 1e6).toFixed(1)} MB · ${Math.round((Date.now() - t0) / 1000)} s`,
   );
   show();
   const tick = setInterval(show, 1000);
@@ -767,6 +788,7 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
     clearInterval(tick);
   }
   S.downloaded.add(dataKey);
+  updateSavedRoads();
   const st = res.stats;
   const out = {
     sampler: res.segments.length ? new LineSampler(res.segments, res.cum) : null,

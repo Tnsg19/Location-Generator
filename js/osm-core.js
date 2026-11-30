@@ -21,18 +21,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * so in `remark` (Overpass answers HTTP 200 with partial data in that case!), or two servers
  * in a row time out — so the caller can split the area into smaller tiles.
  */
-export async function fetchOverpass(query, endpoints = OVERPASS_ENDPOINTS, start = 0, timeoutMs = 90000) {
+export async function fetchOverpass(query, endpoints = OVERPASS_ENDPOINTS, start = 0, timeoutMs = 90000, onBytes = null) {
   let lastErr;
   let timeouts = 0;
   for (let attempt = 0; attempt < endpoints.length * 2; attempt++) {
     const url = endpoints[(start + attempt) % endpoints.length];
     const host = new URL(url).host;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    // Idle timeout: a big tile that keeps streaming is fine; only silence for timeoutMs aborts.
+    let timer;
+    const arm = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), timeoutMs); };
+    arm();
     try {
       const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: query }), signal: ctrl.signal });
       if (res.ok) {
-        const json = await res.json();
+        const json = await readJSON(res, (n) => { arm(); onBytes?.(n); });
         if (typeof json.remark === 'string' && /runtime error|timed out|out of memory/i.test(json.remark)) {
           throw Object.assign(new Error(`${host}: ${json.remark.trim().slice(0, 140)}`), { heavy: true });
         }
@@ -55,6 +58,25 @@ export async function fetchOverpass(query, endpoints = OVERPASS_ENDPOINTS, start
     }
   }
   throw new Error(`all OpenStreetMap servers failed (last: ${lastErr?.message || lastErr})`);
+}
+
+/** Read a JSON body chunk by chunk so progress (and the idle timeout) see every chunk. */
+async function readJSON(res, onChunk) {
+  const reader = res.body && typeof res.body.getReader === 'function' ? res.body.getReader() : null;
+  if (!reader) return res.json();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+    onChunk(value.length);
+  }
+  const buf = new Uint8Array(size);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.length; }
+  return JSON.parse(new TextDecoder().decode(buf));
 }
 
 /** Road classes offered in the UI (OSM `highway=*` values). */
@@ -192,6 +214,81 @@ function isCarriagewaySplit(edges) {
  *     a divided road crosses another road), as long as the cluster stays ≤ 4 × mergeMeters wide
  * Ways are de-duplicated by id because a way crossing a tile border comes back twice.
  */
+/**
+ * Overpass elements → plain ways { id, ids, lat, lng, ow, rb }.
+ * Node identity is the OSM node id, or the 7-decimal coordinate when ids are missing.
+ */
+export function elementsToWays(elements) {
+  let nodeMap = null;
+  for (const el of elements) {
+    if (el.type === 'node') (nodeMap ||= new Map()).set(el.id, el);
+  }
+  const out = [];
+  for (const el of elements) {
+    if (el.type !== 'way') continue;
+    const refs = el.nodes, geom = el.geometry;
+    const len = geom ? geom.length : refs ? refs.length : 0;
+    const ids = [], lat = [], lng = [];
+    for (let i = 0; i < len; i++) {
+      let la, lo;
+      if (geom && geom[i]) { la = geom[i].lat; lo = geom[i].lon; }
+      else if (nodeMap && refs) { const nd = nodeMap.get(refs[i]); if (nd) { la = nd.lat; lo = nd.lon; } }
+      if (la === undefined) continue;
+      ids.push(refs && refs.length === len ? refs[i] : `${la.toFixed(7)},${lo.toFixed(7)}`);
+      lat.push(la);
+      lng.push(lo);
+    }
+    const tags = el.tags || {};
+    const rb = /^(roundabout|circular)$/.test(tags.junction || '');
+    const o = tags.oneway;
+    const ow = o === '-1' ? -1 : o === 'yes' || o === 'true' || o === '1' || rb ? 1 : 0;
+    out.push({ id: el.id, ids, lat, lng, ow, rb });
+  }
+  return out;
+}
+
+/**
+ * Ways → compact typed arrays for the on-device tile cache: 16 bytes per point
+ * (node id + lat/lng as integers of 1e-7°, OSM's own precision) instead of ~70 bytes of
+ * Overpass JSON, and no JSON parsing when reloaded. Null when node ids aren't numeric.
+ */
+export function toCompact(ways) {
+  let total = 0;
+  for (const w of ways) {
+    if (w.ids.length && typeof w.ids[0] !== 'number') return null;
+    total += w.ids.length;
+  }
+  const c = {
+    wayIds: new Float64Array(ways.length), wayLen: new Uint32Array(ways.length), wayFlags: new Uint8Array(ways.length),
+    nodeIds: new Float64Array(total), lat: new Int32Array(total), lng: new Int32Array(total),
+  };
+  let k = 0;
+  ways.forEach((w, i) => {
+    c.wayIds[i] = w.id;
+    c.wayLen[i] = w.ids.length;
+    c.wayFlags[i] = (w.rb ? 1 : 0) | (w.ow === 1 ? 2 : w.ow === -1 ? 4 : 0);
+    for (let j = 0; j < w.ids.length; j++, k++) {
+      c.nodeIds[k] = w.ids[j];
+      c.lat[k] = Math.round(w.lat[j] * 1e7);
+      c.lng[k] = Math.round(w.lng[j] * 1e7);
+    }
+  });
+  return c;
+}
+
+export function compactToWays(c) {
+  const out = [];
+  let k = 0;
+  for (let i = 0; i < c.wayIds.length; i++) {
+    const n = c.wayLen[i], f = c.wayFlags[i];
+    const lat = new Float64Array(n), lng = new Float64Array(n);
+    for (let j = 0; j < n; j++) { lat[j] = c.lat[k + j] / 1e7; lng[j] = c.lng[k + j] / 1e7; }
+    out.push({ id: c.wayIds[i], ids: c.nodeIds.subarray(k, k + n), lat, lng, rb: Boolean(f & 1), ow: f & 2 ? 1 : f & 4 ? -1 : 0 });
+    k += n;
+  }
+  return out;
+}
+
 export class OsmAccumulator {
   constructor(regionSet, {
     wantSegments = true, wantIntersections = false,
@@ -209,52 +306,36 @@ export class OsmAccumulator {
   }
 
   addElements(elements) {
-    let nodeMap = null;
-    for (const el of elements) {
-      if (el.type === 'node') (nodeMap ||= new Map()).set(el.id, el);
+    for (const w of elementsToWays(elements)) this.addWay(w);
+  }
+
+  addCompact(c) {
+    for (const w of compactToWays(c)) this.addWay(w);
+  }
+
+  addWay({ id, ids, lat, lng, ow, rb }) {
+    if (this.seenWays.has(id)) return; // a way crossing a tile border comes back twice
+    this.seenWays.add(id);
+    this.wayCount++;
+    const n = ids.length;
+
+    if (this.wantSegments) {
+      for (let i = 1; i < n; i++) {
+        if (Math.abs(lng[i] - lng[i - 1]) >= 180) continue;
+        if (!this.rs.contains((lat[i] + lat[i - 1]) / 2, (lng[i] + lng[i - 1]) / 2)) continue;
+        const l = fastDistance(lat[i - 1], lng[i - 1], lat[i], lng[i]);
+        if (l > 0) {
+          this.segs.push(lat[i - 1]); this.segs.push(lng[i - 1]); this.segs.push(lat[i]); this.segs.push(lng[i]);
+          this.cum.push((this.total += l));
+        }
+      }
     }
-    for (const el of elements) {
-      if (el.type !== 'way' || this.seenWays.has(el.id)) continue;
-      this.seenWays.add(el.id);
-      this.wayCount++;
 
-      // Collect valid points (OSM id or, failing that, the 7-decimal coordinate as identity).
-      const refs = el.nodes, geom = el.geometry;
-      const len = geom ? geom.length : refs ? refs.length : 0;
-      const ids = [], lat = [], lng = [];
-      for (let i = 0; i < len; i++) {
-        let la, lo;
-        if (geom && geom[i]) { la = geom[i].lat; lo = geom[i].lon; }
-        else if (nodeMap && refs) { const nd = nodeMap.get(refs[i]); if (nd) { la = nd.lat; lo = nd.lon; } }
-        if (la === undefined) continue;
-        ids.push(refs && refs.length === len ? refs[i] : `${la.toFixed(7)},${lo.toFixed(7)}`);
-        lat.push(la);
-        lng.push(lo);
+    if (this.wantIntersections && n > 1) {
+      for (let i = 0; i < n; i++) {
+        this.degree.set(ids[i], (this.degree.get(ids[i]) || 0) + (i > 0 ? 1 : 0) + (i < n - 1 ? 1 : 0));
       }
-      const n = ids.length;
-
-      if (this.wantSegments) {
-        for (let i = 1; i < n; i++) {
-          if (Math.abs(lng[i] - lng[i - 1]) >= 180) continue;
-          if (!this.rs.contains((lat[i] + lat[i - 1]) / 2, (lng[i] + lng[i - 1]) / 2)) continue;
-          const l = fastDistance(lat[i - 1], lng[i - 1], lat[i], lng[i]);
-          if (l > 0) {
-            this.segs.push(lat[i - 1]); this.segs.push(lng[i - 1]); this.segs.push(lat[i]); this.segs.push(lng[i]);
-            this.cum.push((this.total += l));
-          }
-        }
-      }
-
-      if (this.wantIntersections && n > 1) {
-        const tags = el.tags || {};
-        const rb = /^(roundabout|circular)$/.test(tags.junction || '');
-        const o = tags.oneway;
-        const ow = o === '-1' ? -1 : o === 'yes' || o === 'true' || o === '1' || rb ? 1 : 0;
-        for (let i = 0; i < n; i++) {
-          this.degree.set(ids[i], (this.degree.get(ids[i]) || 0) + (i > 0 ? 1 : 0) + (i < n - 1 ? 1 : 0));
-        }
-        this.ways.push({ ids, lat, lng, ow, rb });
-      }
+      this.ways.push({ ids, lat, lng, ow, rb });
     }
   }
 
@@ -388,40 +469,69 @@ const MIN_TILE_DEG = 0.0625; // smallest tile we split down to
 
 /**
  * Download all roads for a RegionSet into an OsmAccumulator.
- * Tiles are fetched in one lane per server (max 3): each server sees ~1 request at a time,
- * which stays inside the public servers' per-client limits, and a slow server only slows
- * its own lane. A tile that is too heavy, or that every server fails on, is retried as
- * 4 smaller tiles (down to MIN_TILE_DEG) before the download gives up.
+ *
+ * - Tiles already saved on this device (`cache`, see tile-cache.js) load without any server.
+ *   Each downloaded tile is saved right away, so a failed download resumes where it stopped.
+ * - Every tile is fetched with the same query (tags for roundabouts/one-way roads included),
+ *   so "along roads" and "intersections" share saved tiles.
+ * - Lanes: 2 on each of the first two servers + 1 on the third. A slow server only slows its
+ *   own lanes; failing lanes move on to the next server.
+ * - A tile that is too heavy, or that every server fails on, is retried as 4 smaller tiles
+ *   (down to MIN_TILE_DEG); the split is remembered so the next run skips straight to it.
  */
 export async function downloadRoads({
   regionSet, regex, tileDeg, wantSegments, wantIntersections,
-  endpoints = OVERPASS_ENDPOINTS, onProgress = () => {}, fetcher = fetchOverpass,
+  endpoints = OVERPASS_ENDPOINTS, onProgress = () => {}, fetcher = fetchOverpass, cache = null,
 }) {
   const queue = tileBBoxes(regionSet, tileDeg);
   const acc = new OsmAccumulator(regionSet, { wantSegments, wantIntersections });
-  let total = queue.length, done = 0, active = 0, splits = 0;
+  let total = queue.length, done = 0, active = 0, splits = 0, cached = 0, bytes = 0, lastReport = 0;
+  const report = () => onProgress({ done, total, ways: acc.wayCount, splits, cached, bytes });
+  const onBytes = (n) => {
+    bytes += n;
+    const now = Date.now();
+    if (now - lastReport > 250) { lastReport = now; report(); }
+  };
+  const split = ([s, w, n, e]) => {
+    const ms = (s + n) / 2, mw = (w + e) / 2;
+    queue.push([s, w, ms, mw], [s, mw, ms, e], [ms, w, n, mw], [ms, mw, n, e]);
+    total += 3;
+    splits++;
+  };
   const lane = async (start) => {
     while (queue.length || active) {
       const tile = queue.shift();
       if (!tile) { await sleep(100); continue; } // another lane may still split a tile
       active++;
       try {
-        const json = await fetcher(buildQuery(tile, regex, { withTags: wantIntersections }), endpoints, start);
-        acc.addElements(json.elements || []);
-        done++;
+        const saved = cache ? await cache.get(regex, tile).catch(() => null) : null;
+        if (saved === 'split') {
+          split(tile);
+        } else if (saved) {
+          acc.addCompact(saved);
+          cached++;
+          done++;
+        } else {
+          const json = await fetcher(buildQuery(tile, regex, { withTags: true }), endpoints, start, undefined, onBytes);
+          const ways = elementsToWays(json.elements || []);
+          for (const w of ways) acc.addWay(w);
+          if (cache) { const c = toCompact(ways); if (c) cache.put(regex, tile, c).catch(() => {}); }
+          done++;
+        }
       } catch (err) {
         const [s, w, n, e] = tile;
         if (n - s <= MIN_TILE_DEG && e - w <= MIN_TILE_DEG) throw err;
-        const ms = (s + n) / 2, mw = (w + e) / 2;
-        queue.push([s, w, ms, mw], [s, mw, ms, e], [ms, w, n, mw], [ms, mw, n, e]);
-        total += 3;
-        splits++;
+        // Remember only real "too heavy" splits; a split caused by a server outage would
+        // otherwise make every later download use many more, smaller requests.
+        if (err.heavy) cache?.markSplit(regex, tile).catch(() => {});
+        split(tile);
       } finally {
         active--;
       }
-      onProgress({ done, total, ways: acc.wayCount, splits });
+      report();
     }
   };
-  await Promise.all(endpoints.slice(0, 3).map((_, i) => lane(i)));
+  const starts = endpoints.length >= 3 ? [0, 1, 0, 1, 2] : endpoints.map((_, i) => i);
+  await Promise.all(starts.map((i) => lane(i)));
   return acc;
 }
