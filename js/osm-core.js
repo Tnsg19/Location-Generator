@@ -3,8 +3,10 @@
 
 import { fastDistance } from './geo.js';
 
+/** Public Overpass servers (all allow browser requests). Tiles are spread across them. */
 export const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
 ];
 

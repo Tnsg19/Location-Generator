@@ -133,7 +133,7 @@ The only slow step is the network call to Street View (about 100–300 ms each).
 | Junction grouping: one pass to count node degrees, then union-find with path compression | `OsmAccumulator` | ~linear in road nodes |
 | Lazy Fisher–Yates shuffle (no repeats, no full shuffle up front) | `shuffledIndices` | O(1) per draw |
 | OSM download, JSON parsing and grouping in a **long-lived Web Worker** that keeps the last 3 downloads | `osm-worker.js` | UI never freezes; changing only the grouping settings needs no new download |
-| Overpass `out skel geom qt` (no tags); tags are downloaded only for roundabouts and one-way roads; big regions split into tiles, 2 in parallel | `osm-core.js` | smallest payload |
+| Overpass `out skel geom qt` (no tags); tags are downloaded only for roundabouts and one-way roads; big regions split into tiles, fetched one per server from 3 public servers at once, with a 90 s timeout and fallback to the next server | `osm-core.js`, `osm-worker.js` | smallest payload; one slow or hung server does not stall the download |
 | Map pins on one `google.maps.Data` layer; counter and stats updated once per animation frame | `app.js` | handles thousands of pins |
 
 ### Big regions (countries)

@@ -678,16 +678,29 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
       throw new DOMException('Aborted', 'AbortError');
     }
   }
-  setStatus(`${prefix}Downloading OpenStreetMap roads… 0/${nTiles} tiles`);
-  const res = await runOsmWorker(
-    {
-      key: dataKey, regions: rs.toTransfer(), regex, tileDeg, endpoints: OVERPASS_ENDPOINTS,
-      wantSegments: !wantIntersections, wantIntersections,
-      mergeMeters: cfg.mergeMeters, groupRoundabouts: cfg.groupRoundabouts,
-    },
-    signal,
-    (p) => setStatus(`${prefix}Downloading OpenStreetMap roads… ${p.done}/${p.total} tiles · ${p.ways.toLocaleString()} roads`),
+  // Each tile is a few MB and can take 20–60 s on the public servers: show a ticking clock.
+  const t0 = Date.now();
+  let last = { done: 0, total: nTiles, ways: 0 };
+  const show = () => setStatus(
+    `${prefix}Downloading OpenStreetMap roads… ${last.done}/${last.total} tiles · ` +
+    `${last.ways.toLocaleString()} roads · ${Math.round((Date.now() - t0) / 1000)} s`,
   );
+  show();
+  const tick = setInterval(show, 1000);
+  let res;
+  try {
+    res = await runOsmWorker(
+      {
+        key: dataKey, regions: rs.toTransfer(), regex, tileDeg, endpoints: OVERPASS_ENDPOINTS,
+        wantSegments: !wantIntersections, wantIntersections,
+        mergeMeters: cfg.mergeMeters, groupRoundabouts: cfg.groupRoundabouts,
+      },
+      signal,
+      (p) => { last = p; show(); },
+    );
+  } finally {
+    clearInterval(tick);
+  }
   S.downloaded.add(dataKey);
   const st = res.stats;
   const out = {
