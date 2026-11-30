@@ -7,29 +7,16 @@
 // settings, or the same region again, needs no new download.
 
 import { RegionSet } from './geo.js';
-import { OsmAccumulator, buildQuery, tileBBoxes, fetchOverpass } from './osm-core.js';
+import { downloadRoads } from './osm-core.js';
 
 const cache = new Map();
 
 async function download(data) {
   const { id, regions, regex, tileDeg, wantSegments, wantIntersections, endpoints } = data;
-  const rs = RegionSet.fromTransfer(regions);
-  const tiles = tileBBoxes(rs, tileDeg);
-  const acc = new OsmAccumulator(rs, { wantSegments, wantIntersections });
-  let next = 0, done = 0;
-  // One lane per server (max 3): each server only sees ~1 request at a time, which stays
-  // inside the public servers' per-client limits, and a slow server only slows its own lane.
-  const lane = async (start) => {
-    while (next < tiles.length) {
-      const tile = tiles[next++];
-      const json = await fetchOverpass(buildQuery(tile, regex, { withTags: wantIntersections }), endpoints, start);
-      acc.addElements(json.elements || []);
-      done++;
-      self.postMessage({ id, type: 'progress', done, total: tiles.length, ways: acc.wayCount });
-    }
-  };
-  await Promise.all(endpoints.slice(0, 3).map((_, i) => lane(i)));
-  return acc;
+  return downloadRoads({
+    regionSet: RegionSet.fromTransfer(regions), regex, tileDeg, wantSegments, wantIntersections, endpoints,
+    onProgress: (p) => self.postMessage({ id, type: 'progress', ...p }),
+  });
 }
 
 self.onmessage = async ({ data }) => {

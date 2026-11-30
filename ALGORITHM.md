@@ -154,8 +154,8 @@ The only slow step is the network call to Street View (about 100–300 ms each).
 | Junction grouping: one pass to count node degrees, then union-find with path compression | `OsmAccumulator` | ~linear in road nodes |
 | Lazy Fisher–Yates shuffle (no repeats, no full shuffle up front) | `shuffledIndices` | O(1) per draw |
 | OSM download, JSON parsing and grouping in a **long-lived Web Worker** that keeps the last 3 downloads | `osm-worker.js` | UI never freezes; changing only the grouping settings needs no new download |
-| Overpass `out skel geom qt` (no tags); tags are downloaded only for roundabouts and one-way roads; big regions split into tiles, fetched one per server from 3 public servers at once, with a 90 s timeout and fallback to the next server | `osm-core.js`, `osm-worker.js` | smallest payload; one slow or hung server does not stall the download |
-| Map pins on one `google.maps.Data` layer; counter and stats updated once per animation frame | `app.js` | handles thousands of pins |
+| Overpass `out skel geom qt` (no tags); tags only for roundabouts and one-way roads. Tiles are fetched one per server from 3 public servers at once, with backoff on 429/5xx, a 90 s timeout and fallback to the next server. A tile that is too heavy is retried as 4 smaller tiles, down to 0.0625°. Too heavy means the server says `runtime error` in its reply (sent with HTTP 200 and partial data), or two servers time out | `osm-core.js` | smallest payload; overloaded servers don't sink the download, and partial data is never mistaken for complete |
+| **All pins on one `<canvas>` overlay**. Each pin is two pre-computed Web Mercator numbers and one `drawImage` of a pre-rendered dot. New pins are painted incrementally, a full redraw happens only when the view changes, and clicks find the nearest pin by distance | `pin-layer.js` | With one Google marker per pin, adding pins at 50/s at 1,000 pins blocked the page for 6.8 s out of 7 s (~15 fps), and the tab crashed at 5,000. With the canvas layer: 60 fps at 10,000 pins |
 
 ### Big regions (countries)
 OSM road data for a whole country can be hundreds of MB. Road mode therefore has a

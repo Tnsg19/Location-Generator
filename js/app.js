@@ -9,6 +9,7 @@ import { createStreetView } from './streetview.js';
 import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
 import { parseMapsLink, lookupBoundaries, fetchBoundaryParts, viewRect } from './boundary.js';
+import { createPinLayer } from './pin-layer.js';
 import { loadGoogleMaps } from './maps-loader.js';
 
 const COUNTRY_URL =
@@ -180,19 +181,9 @@ async function initMap(g) {
   if ($('showCoverage').checked) S.coverage.setMap(S.map);
   S.info = new maps.InfoWindow();
 
-  S.map.data.setStyle((f) => ({
-    icon: {
-      path: g.maps.SymbolPath.CIRCLE,
-      scale: 4.5,
-      fillColor: f.getProperty('official') ? COLOR.official : COLOR.unofficial,
-      fillOpacity: 1,
-      strokeColor: '#ffffff',
-      strokeWeight: 1.5,
-    },
-    zIndex: 10,
-  }));
-  S.map.data.addListener('click', onPinClick);
-  S.map.addListener('click', (e) => S.draw && onDrawClick(e.latLng));
+  // All pins live on one canvas overlay (one marker per pin froze the page at a few thousand pins).
+  S.pinLayer = createPinLayer(g.maps, S.map, { colors: COLOR });
+  S.map.addListener('click', (e) => (S.draw ? onDrawClick(e.latLng) : openPinAt(e.latLng)));
   S.map.addListener('mousemove', (e) => S.draw && onDrawMove(e.latLng));
   S.map.addListener('dblclick', () => S.draw?.type === 'poly' && finishPolygon());
   S.map.addListener('idle', () => {
@@ -204,7 +195,7 @@ async function initMap(g) {
     addRegion(r.parts, { name: r.name, kind: r.kind, enabled: r.enabled !== false, count: r.count ?? null, fit: false, save: false });
   }
   regionsChanged();
-  for (const p of S.pins) if (!p.feature && !p.removed) p.feature = addFeature(p); // pins loaded before the map
+  S.pinLayer.add(activePins()); // pins loaded before the map
 }
 
 /* ================================================================== regions */
@@ -235,7 +226,7 @@ function addRegion(parts, { name, kind = 'include', enabled = true, count = null
   };
   r.polys = parts.map((rings) => {
     const poly = new S.maps.Polygon({ map: S.map, paths: rings.map(toLatLngs), editable: false, ...regionStyle(r) });
-    poly.addListener('click', (e) => S.draw && onDrawClick(e.latLng));
+    poly.addListener('click', (e) => (S.draw ? onDrawClick(e.latLng) : openPinAt(e.latLng)));
     poly.addListener('mousemove', (e) => S.draw && onDrawMove(e.latLng));
     poly.getPaths().forEach((path) =>
       ['set_at', 'insert_at', 'remove_at'].forEach((ev) => path.addListener(ev, () => r.editing && regionEdited(r))));
@@ -654,28 +645,19 @@ $('btnView').onclick = () => {
 
 /* ===================================================================== pins */
 
-function addFeature(p) {
-  if (!S.map) return null;
-  return S.map.data.add({
-    geometry: new S.g.maps.Data.Point({ lat: p.lat, lng: p.lng }),
-    properties: { i: p.i, official: p.official },
-  });
-}
-
 function addPins(pins) {
   for (const p of pins) {
-    p.i = S.pins.length;
     S.pins.push(p);
-    p.feature = addFeature(p);
     S.counts[p.official ? 'official' : 'unofficial']++;
   }
+  S.pinLayer?.add(pins); // drawn incrementally, no full map re-render
   scheduleBadge();
 }
 
 function removePin(p) {
   if (p.removed) return;
   p.removed = true;
-  if (p.feature) S.map.data.remove(p.feature);
+  S.pinLayer?.refresh();
   S.counts[p.official ? 'official' : 'unofficial']--;
   scheduleBadge();
 }
@@ -694,9 +676,8 @@ function scheduleBadge() {
   });
 }
 
-function onPinClick(e) {
-  if (S.draw) return onDrawClick(e.latLng);
-  const p = S.pins[e.feature.getProperty('i')];
+function openPinAt(latLng) {
+  const p = S.pinLayer?.pinAt(latLng);
   if (!p) return;
   const view = button('Street View', '', 'Open this panorama', () => {
     const sv = S.map.getStreetView();
@@ -712,7 +693,7 @@ function onPinClick(e) {
     el('div', { className: 'btn-row' }, [view, del]),
   ]);
   S.info.setContent(content);
-  S.info.setPosition(e.latLng);
+  S.info.setPosition({ lat: p.lat, lng: p.lng });
   S.info.open({ map: S.map });
 }
 
@@ -902,8 +883,21 @@ function scheduleStats(s, progress) {
   requestAnimationFrame(() => { const [a, b] = statsQueued; statsQueued = null; renderStats(a, b); });
 }
 
+// Live rate over the last ~10 s (the running average hides slow-downs as a region fills up).
+let speedHist = [], speedRun = 0;
+function recentSpeed(s) {
+  const now = Date.now();
+  if (speedRun !== s.started) { speedHist = []; speedRun = s.started; }
+  const last = speedHist[speedHist.length - 1];
+  if (!last || now - last[0] >= 500) speedHist.push([now, s.found]);
+  while (speedHist.length > 2 && now - speedHist[0][0] > 10000) speedHist.shift();
+  const [t0, f0] = speedHist[0];
+  return now - t0 > 900 ? ((s.found - f0) * 1000) / (now - t0) : null;
+}
+
 function renderStats(s, progress) {
   const secs = Math.max(0.001, (Date.now() - s.started) / 1000);
+  const now = recentSpeed(s);
   const rows = [
     ['Found', `${s.found.toLocaleString()} / ${s.target.toLocaleString()}`],
     ['Street View calls', s.calls],
@@ -916,7 +910,8 @@ function renderStats(s, progress) {
   if (s.olderImagery) rows.push(['Older imagery used', s.olderImagery]);
   if (s.outside) rows.push(['Outside region', s.outside]);
   if (s.errors) rows.push(['Errors', s.errors]);
-  rows.push(['Speed', `${(s.found / secs).toFixed(1)} pins/s`]);
+  if (now != null && !s.elapsed) rows.push(['Speed now (10 s)', `${now.toFixed(1)} pins/s`]);
+  rows.push(['Average speed', `${(s.found / secs).toFixed(1)} pins/s`]);
   $('stats').innerHTML = rows
     .map(([k, v]) => `<dt>${k}</dt><dd>${typeof v === 'number' ? v.toLocaleString() : v}</dd>`)
     .join('');
@@ -962,11 +957,7 @@ $('fileMap').addEventListener('change', async (e) => {
 $('btnClearPins').onclick = () => {
   const n = activePins().length;
   if (!n || !confirm(`Remove all ${n.toLocaleString()} pins?`)) return;
-  if (S.map) {
-    const features = [];
-    S.map.data.forEach((f) => features.push(f));
-    features.forEach((f) => S.map.data.remove(f));
-  }
+  S.pinLayer?.clear();
   S.pins = [];
   S.counts = { official: 0, unofficial: 0 };
   scheduleBadge();

@@ -71,6 +71,7 @@ js/geo.js           geometry: region index, include/exclude, sampling, duplicate
 js/osm-core.js      Overpass query, junction detection and grouping
 js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
 js/boundary.js      Google Maps / OSM link → area list → stitched outline
+js/pin-layer.js     all pins drawn on one canvas overlay (fast with 10,000+ pins)
 js/dates.js         panorama date filter
 js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
 js/export.js        JSON import/export

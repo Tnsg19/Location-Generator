@@ -16,26 +16,45 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * POST one Overpass query. Starts at server `start` and moves to the next server on an error,
  * a rate limit or a timeout (a hung server must not stall anything). Works in the page,
  * in the Web Worker and in Node.
+ *
+ * Throws an error with `.heavy = true` when the query itself is too big — the server says
+ * so in `remark` (Overpass answers HTTP 200 with partial data in that case!), or two servers
+ * in a row time out — so the caller can split the area into smaller tiles.
  */
 export async function fetchOverpass(query, endpoints = OVERPASS_ENDPOINTS, start = 0, timeoutMs = 90000) {
   let lastErr;
+  let timeouts = 0;
   for (let attempt = 0; attempt < endpoints.length * 2; attempt++) {
     const url = endpoints[(start + attempt) % endpoints.length];
+    const host = new URL(url).host;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: query }), signal: ctrl.signal });
-      if (res.ok) return await res.json();
-      lastErr = new Error(`${new URL(url).host} answered HTTP ${res.status}`);
-      if (res.status === 429 || res.status >= 500) await sleep(1000 * (attempt + 1));
+      if (res.ok) {
+        const json = await res.json();
+        if (typeof json.remark === 'string' && /runtime error|timed out|out of memory/i.test(json.remark)) {
+          throw Object.assign(new Error(`${host}: ${json.remark.trim().slice(0, 140)}`), { heavy: true });
+        }
+        return json;
+      }
+      lastErr = new Error(`${host} answered HTTP ${res.status}`);
+      // 429 = rate limited, 502/503/504 = overloaded: give the servers a moment.
+      if (res.status === 429 || res.status >= 500) await sleep(1500 * (attempt + 1));
     } catch (err) {
-      lastErr = err?.name === 'AbortError' ? new Error(`${new URL(url).host} timed out`) : err;
+      if (err.heavy) throw err;
+      if (err?.name === 'AbortError') {
+        lastErr = new Error(`${host} timed out`);
+        if (++timeouts >= 2) throw Object.assign(lastErr, { heavy: true });
+      } else {
+        lastErr = err;
+      }
       await sleep(500);
     } finally {
       clearTimeout(timer);
     }
   }
-  throw lastErr;
+  throw new Error(`all OpenStreetMap servers failed (last: ${lastErr?.message || lastErr})`);
 }
 
 /** Road classes offered in the UI (OSM `highway=*` values). */
@@ -358,4 +377,46 @@ export class OsmAccumulator {
     }
     return { list: out.view(), stats: { junctionNodes, splitsIgnored: splits, intersections: count, roundabouts } };
   }
+}
+
+const MIN_TILE_DEG = 0.0625; // smallest tile we split down to
+
+/**
+ * Download all roads for a RegionSet into an OsmAccumulator.
+ * Tiles are fetched in one lane per server (max 3): each server sees ~1 request at a time,
+ * which stays inside the public servers' per-client limits, and a slow server only slows
+ * its own lane. A tile that is too heavy, or that every server fails on, is retried as
+ * 4 smaller tiles (down to MIN_TILE_DEG) before the download gives up.
+ */
+export async function downloadRoads({
+  regionSet, regex, tileDeg, wantSegments, wantIntersections,
+  endpoints = OVERPASS_ENDPOINTS, onProgress = () => {}, fetcher = fetchOverpass,
+}) {
+  const queue = tileBBoxes(regionSet, tileDeg);
+  const acc = new OsmAccumulator(regionSet, { wantSegments, wantIntersections });
+  let total = queue.length, done = 0, active = 0, splits = 0;
+  const lane = async (start) => {
+    while (queue.length || active) {
+      const tile = queue.shift();
+      if (!tile) { await sleep(100); continue; } // another lane may still split a tile
+      active++;
+      try {
+        const json = await fetcher(buildQuery(tile, regex, { withTags: wantIntersections }), endpoints, start);
+        acc.addElements(json.elements || []);
+        done++;
+      } catch (err) {
+        const [s, w, n, e] = tile;
+        if (n - s <= MIN_TILE_DEG && e - w <= MIN_TILE_DEG) throw err;
+        const ms = (s + n) / 2, mw = (w + e) / 2;
+        queue.push([s, w, ms, mw], [s, mw, ms, e], [ms, w, n, mw], [ms, mw, n, e]);
+        total += 3;
+        splits++;
+      } finally {
+        active--;
+      }
+      onProgress({ done, total, ways: acc.wayCount, splits });
+    }
+  };
+  await Promise.all(endpoints.slice(0, 3).map((_, i) => lane(i)));
+  return acc;
 }
