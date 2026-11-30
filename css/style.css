@@ -34,7 +34,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; margin: 0; overflow: hidden; } /* app shell: only the panel scrolls */
 body {
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
@@ -162,7 +162,7 @@ button.icon { padding: 2px 7px; font-size: 12px; background: transparent; }
 .mode:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip { flex-direction: row; cursor: pointer; }
+.chip { flex-direction: row; cursor: pointer; position: relative; } /* anchors the hidden checkbox */
 .chip input { position: absolute; opacity: 0; pointer-events: none; }
 .chip span {
   padding: 4px 10px;
