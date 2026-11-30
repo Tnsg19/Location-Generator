@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Location Generator</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <header class="brand">
+      <h1>Location Generator</h1>
+      <p>Random Street View locations inside a region</p>
+    </header>
+
+    <!-- 1. Region -->
+    <section class="card">
+      <h2><span class="step">1</span>Region</h2>
+      <div class="btn-row">
+        <button type="button" id="btnRect">Rectangle</button>
+        <button type="button" id="btnPoly">Polygon</button>
+        <button type="button" id="btnView">Current view</button>
+        <label class="btn" for="fileGeo">GeoJSON…</label>
+        <input type="file" id="fileGeo" accept=".json,.geojson,application/json" hidden>
+      </div>
+      <ul id="regionList" class="region-list"></ul>
+      <p id="regionSummary" class="muted small">No region yet — draw one on the map or import a GeoJSON polygon.</p>
+    </section>
+
+    <!-- 2. Mode -->
+    <section class="card">
+      <h2><span class="step">2</span>Mode</h2>
+      <div id="modeList" class="mode-list"></div>
+    </section>
+
+    <!-- 3. Settings -->
+    <section class="card">
+      <h2><span class="step">3</span>Settings</h2>
+      <div class="grid2">
+        <label>Pins to generate
+          <input type="number" id="target" min="1" max="100000" value="100">
+        </label>
+        <label>Duplicate range (km)
+          <input type="number" id="dupKm" min="0" step="0.1" value="1">
+        </label>
+        <label>Search radius (m)
+          <input type="number" id="radius" min="1" max="50000" placeholder="auto">
+        </label>
+        <label>Parallel requests
+          <input type="number" id="concurrency" min="1" max="64" value="20">
+        </label>
+      </div>
+
+      <div class="setting" data-modes="road">
+        <label>Road data
+          <select id="roadSource">
+            <option value="auto">Auto (OSM for small regions, snap for large)</option>
+            <option value="osm">OpenStreetMap roads — uniform by length</option>
+            <option value="snap">Coverage snap — no download, fastest start</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="setting" data-modes="road intersection">
+        <span class="label">Road types</span>
+        <div id="roadClasses" class="chips"></div>
+      </div>
+
+      <div class="setting" data-modes="highway">
+        <label class="check"><input type="checkbox" id="includeLinks" checked> Include ramps / slip roads (_link)</label>
+      </div>
+
+      <div class="setting" data-modes="unofficial all">
+        <label class="check"><input type="checkbox" id="outdoorOnly" checked> Outdoor panoramas only</label>
+      </div>
+
+      <div class="grid2">
+        <label>Heading
+          <select id="headingMode">
+            <option value="road">Along the road</option>
+            <option value="random">Random</option>
+          </select>
+        </label>
+        <label class="check mt"><input type="checkbox" id="showCoverage"> Show coverage layer</label>
+      </div>
+    </section>
+
+    <!-- 4. Run -->
+    <section class="card">
+      <div class="btn-row">
+        <button type="button" id="btnGenerate" class="primary">Generate</button>
+        <button type="button" id="btnStop" disabled>Stop</button>
+      </div>
+      <div class="progress"><div id="progressBar"></div></div>
+      <p id="status" class="small muted">Ready.</p>
+      <dl id="stats" class="stats"></dl>
+    </section>
+
+    <!-- 5. Export -->
+    <section class="card">
+      <h2><span class="step">4</span>Export</h2>
+      <label>Map name
+        <input type="text" id="mapName" value="Generated Locations">
+      </label>
+      <label class="check"><input type="checkbox" id="pinPanoId"> Lock pano ID (fill top-level <code>panoId</code>)</label>
+      <div class="btn-row">
+        <button type="button" id="btnExport" class="primary">Export JSON</button>
+        <label class="btn" for="fileMap">Load JSON…</label>
+        <input type="file" id="fileMap" accept=".json,application/json" hidden>
+        <button type="button" id="btnClearPins" class="ghost">Clear pins</button>
+      </div>
+      <p class="small muted">Loaded pins are kept and count toward the duplicate check.</p>
+    </section>
+
+    <footer class="small muted">
+      <button type="button" id="btnKey" class="link">Change API key</button>
+      · Road data © OpenStreetMap contributors
+    </footer>
+  </aside>
+
+  <main id="mapWrap">
+    <div id="map"></div>
+
+    <div id="pinBadge" class="badge" aria-live="polite">
+      <strong id="pinTotal">0</strong> <span>pins</span>
+      <span class="legend"><i class="dot official"></i><span id="pinOfficial">0</span></span>
+      <span class="legend"><i class="dot unofficial"></i><span id="pinUnofficial">0</span></span>
+    </div>
+
+    <div id="drawBar" class="drawbar" hidden>
+      <span id="drawText"></span>
+      <button type="button" id="drawUndo">Undo</button>
+      <button type="button" id="drawFinish" class="primary">Finish</button>
+      <button type="button" id="drawCancel" class="ghost">Cancel</button>
+    </div>
+
+    <div id="keyOverlay" class="overlay" hidden>
+      <form id="keyForm" class="key-card">
+        <h2>Google Maps API key</h2>
+        <p class="small">The map and Street View lookups need a key with the <b>Maps JavaScript API</b> enabled.
+          It is stored only in this browser.</p>
+        <input type="password" id="keyInput" placeholder="AIza…" autocomplete="off" required>
+        <p id="keyError" class="error small" hidden></p>
+        <button type="submit" class="primary">Load map</button>
+      </form>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </main>
+</div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
