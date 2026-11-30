@@ -73,3 +73,24 @@ test('download gives up once tiles cannot be split further', async () => {
     fetcher: async () => { throw new Error('all OpenStreetMap servers failed (last: a.example answered HTTP 502)'); },
   }), /HTTP 502/);
 });
+
+test('regions sharing a grid square both get their full area downloaded', async () => {
+  const { tileBBoxes } = await import('../js/osm-core.js');
+  const { mulberry32 } = await import('../js/geo.js');
+  // Like Kamphaeng Phet (north) and Nakhon Sawan, whose western lobe lies just south of it
+  // inside the same 0.5° grid squares.
+  const north = new Region([[[15.9, 99.2], [15.9, 99.9], [16.6, 99.9], [16.6, 99.2]]]);
+  const south = new Region([[[15.6, 99.3], [15.6, 100.6], [16.1, 100.6], [16.1, 99.9], [15.95, 99.9], [15.95, 99.3]]]);
+  for (const order of [[north, south], [south, north]]) {
+    const rs = new RegionSet(order);
+    const tiles = tileBBoxes(rs, 0.5);
+    const covered = (lat, lng) => tiles.some(([s, w, n, e]) => lat >= s && lat <= n && lng >= w && lng <= e);
+    const rng = mulberry32(5);
+    let missed = 0;
+    for (let i = 0; i < 4000; i++) {
+      const p = rs.randomPoint(rng);
+      if (!covered(p.lat, p.lng)) missed++;
+    }
+    assert.equal(missed, 0, `${missed} of 4000 points in the regions fall outside every download tile`);
+  }
+});

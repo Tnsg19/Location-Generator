@@ -112,12 +112,17 @@ export function tileBBoxes(regionSet, tileDeg) {
     for (let a = Math.floor(s / tileDeg); a * tileDeg < n; a++) {
       for (let b = Math.floor(w / tileDeg); b * tileDeg < e; b++) {
         const key = `${a},${b}`;
-        if (seen.has(key)) continue;
         const t = [
           Math.max(a * tileDeg, s), Math.max(b * tileDeg, w),
           Math.min((a + 1) * tileDeg, n), Math.min((b + 1) * tileDeg, e),
         ];
-        if (tileTouches(t, r)) seen.set(key, t);
+        if (!tileTouches(t, r)) continue;
+        // Another region already uses this grid square: widen the tile to cover both
+        // (keeping the first region's piece only left part of the second region undownloaded).
+        const old = seen.get(key);
+        seen.set(key, old
+          ? [Math.min(old[0], t[0]), Math.min(old[1], t[1]), Math.max(old[2], t[2]), Math.max(old[3], t[3])]
+          : t);
       }
     }
   }
