@@ -7,37 +7,9 @@
 // settings, or the same region again, needs no new download.
 
 import { RegionSet } from './geo.js';
-import { OsmAccumulator, buildQuery, tileBBoxes } from './osm-core.js';
+import { OsmAccumulator, buildQuery, tileBBoxes, fetchOverpass } from './osm-core.js';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cache = new Map();
-
-const REQUEST_TIMEOUT = 90000; // a hung server must not stall the download
-
-/**
- * Fetch one tile. Starts at server `start` and moves to the next server on an error,
- * a rate limit or a timeout. Servers that just failed are tried later, not first.
- */
-async function fetchOverpass(query, endpoints, start = 0) {
-  let lastErr;
-  for (let attempt = 0; attempt < endpoints.length * 2; attempt++) {
-    const url = endpoints[(start + attempt) % endpoints.length];
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT);
-    try {
-      const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: query }), signal: ctrl.signal });
-      if (res.ok) return await res.json(); // JSON parse happens here, off the UI thread
-      lastErr = new Error(`${new URL(url).host} answered HTTP ${res.status}`);
-      if (res.status === 429 || res.status >= 500) await sleep(1000 * (attempt + 1));
-    } catch (err) {
-      lastErr = err?.name === 'AbortError' ? new Error(`${new URL(url).host} timed out`) : err;
-      await sleep(500);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw lastErr;
-}
 
 async function download(data) {
   const { id, regions, regex, tileDeg, wantSegments, wantIntersections, endpoints } = data;

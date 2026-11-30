@@ -27,6 +27,11 @@
         <label class="btn" for="fileGeo" tabindex="0">GeoJSON…</label>
         <input type="file" id="fileGeo" accept=".json,.geojson,application/json,application/geo+json" hidden>
       </div>
+      <form id="linkForm" class="link-row">
+        <input type="text" id="placeLink" placeholder="Paste a Google Maps link (or OSM link, or lat, lng)" autocomplete="off" spellcheck="false" aria-label="Google Maps link">
+        <button type="submit" id="btnLink">Add</button>
+      </form>
+      <p id="linkStatus" class="small muted" hidden></p>
       <ul id="regionList" class="region-list"></ul>
       <p id="regionSummary" class="muted small">No region yet — draw one on the map, pick a country, or import GeoJSON.</p>
       <div class="btn-row" id="regionTools" hidden>
@@ -205,6 +210,19 @@
     <div class="btn-row">
       <button type="submit" value="cancel" class="ghost">Cancel</button>
       <button type="submit" value="add" id="countryAdd" class="primary">Add selected</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="boundaryDialog" class="dialog">
+  <form method="dialog" class="dialog-card">
+    <h2>Choose the area</h2>
+    <p id="boundaryFor" class="small muted"></p>
+    <div id="boundaryList" class="country-list"></div>
+    <p class="small muted">Outlines from OpenStreetMap (Google doesn't publish boundary shapes).</p>
+    <div class="btn-row">
+      <button type="submit" value="cancel" class="ghost">Cancel</button>
+      <button type="submit" value="add" class="primary">Add region</button>
     </div>
   </form>
 </dialog>

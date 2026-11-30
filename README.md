@@ -6,7 +6,9 @@ A browser tool that generates random Street View locations inside regions you ch
 then exports them as map-making.app / GeoGuessr `customCoordinates` JSON.
 
 - **Regions:**
-  - Sources: rectangle, polygon, circle, current view, country picker, or GeoJSON import.
+  - Sources: rectangle, polygon, circle, current view, country picker, GeoJSON import, or a pasted
+    **Google Maps link** (e.g. a district's page): the page lists the areas at that place, with the one
+    the link names pre-selected, and adds its outline (from OpenStreetMap, since Google doesn't publish boundary shapes).
   - Each region can be set to include or exclude, switched on or off, renamed, and edited.
   - Pins are spread by area, or set per region.
   - Regions can be saved to and loaded from a GeoJSON file.
@@ -68,6 +70,7 @@ js/generator.js     generation loop + per-mode candidate sources
 js/geo.js           geometry: region index, include/exclude, sampling, duplicate grid, GeoJSON
 js/osm-core.js      Overpass query, junction detection and grouping
 js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
+js/boundary.js      Google Maps / OSM link → area list → stitched outline
 js/dates.js         panorama date filter
 js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
 js/export.js        JSON import/export

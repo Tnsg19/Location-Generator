@@ -10,6 +10,34 @@ export const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
 ];
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * POST one Overpass query. Starts at server `start` and moves to the next server on an error,
+ * a rate limit or a timeout (a hung server must not stall anything). Works in the page,
+ * in the Web Worker and in Node.
+ */
+export async function fetchOverpass(query, endpoints = OVERPASS_ENDPOINTS, start = 0, timeoutMs = 90000) {
+  let lastErr;
+  for (let attempt = 0; attempt < endpoints.length * 2; attempt++) {
+    const url = endpoints[(start + attempt) % endpoints.length];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: query }), signal: ctrl.signal });
+      if (res.ok) return await res.json();
+      lastErr = new Error(`${new URL(url).host} answered HTTP ${res.status}`);
+      if (res.status === 429 || res.status >= 500) await sleep(1000 * (attempt + 1));
+    } catch (err) {
+      lastErr = err?.name === 'AbortError' ? new Error(`${new URL(url).host} timed out`) : err;
+      await sleep(500);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
 /** Road classes offered in the UI (OSM `highway=*` values). */
 export const ROAD_CLASSES = [
   { id: 'motorway', label: 'Motorway', on: true },

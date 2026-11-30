@@ -36,6 +36,27 @@ A run stops on the first of these: target reached; Stop pressed; all candidates 
 (intersection mode); 5,000 attempts in a row without a new pin (the region is full at this
 duplicate range); 40 API errors in a row.
 
+### Regions from a Google Maps link
+Google has no API that returns boundary shapes, so the link is used only for **what** and **where**:
+
+1. **Read the link** (`parseMapsLink`): the place name from `/maps/place/<name>/`, the pinned
+   location from `!3d<lat>!4d<lng>` (or the `@lat,lng,zoom` centre, or `?q=lat,lng`).
+   OpenStreetMap relation/way links and plain `lat, lng` also work. Short `maps.app.goo.gl`
+   links cannot be expanded from a web page; the user is asked for the full link.
+2. **List the areas containing that point** with one Overpass `is_in` query: country,
+   province, district, subdistrict, national parks. Timezones and similar are dropped.
+3. **Rank** them. The area whose name matches the link is first and marked. Matching ignores
+   accents and words like "District", "Province" and "Amphoe", and compares whole words, so
+   "Tai" (Thailand in some language) does not match "Phran Kra**tai**". The rest follow from
+   most to least specific. If the link has a zoom level, a last option adds the
+   approximate rectangle that the link showed.
+4. **Download the chosen outline** (`relation(id); out geom;`) and **stitch** its pieces:
+   pieces are joined end to end in either direction into closed rings, and each hole is
+   attached to the smallest outer ring containing it. Pieces that don't close are reported
+   and left out, not guessed.
+
+Example: the Phran Kratai District link gives 22 outline pieces → 1 closed ring of 14,658 points, 1,007 km².
+
 ## Modes
 
 | Mode | Candidate source | Lookup | Default radius |

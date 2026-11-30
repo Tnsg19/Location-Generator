@@ -8,6 +8,7 @@ import { MODES, makeCandidateSource, runGenerator } from './generator.js';
 import { createStreetView } from './streetview.js';
 import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
+import { parseMapsLink, lookupBoundaries, fetchBoundaryParts, viewRect } from './boundary.js';
 import { loadGoogleMaps } from './maps-loader.js';
 
 const COUNTRY_URL =
@@ -431,6 +432,7 @@ $('btnCountry').onclick = async () => {
   S.countryPick.clear();
   $('countryPicked').textContent = '0';
   $('countrySearch').value = '';
+  $('countryDialog').returnValue = ''; // Esc keeps the old value otherwise
   $('countryDialog').showModal();
   try {
     await loadCountries();
@@ -449,6 +451,88 @@ $('countryDialog').addEventListener('close', () => {
   if (!added.length) return;
   regionsChanged();
   fitRegions(added);
+});
+
+/* ------------------------------------------------- link → area outline */
+
+function linkStatus(text) {
+  $('linkStatus').hidden = !text;
+  $('linkStatus').textContent = text || '';
+}
+
+async function addOutline(type, id, name) {
+  linkStatus(`Downloading the outline of ${name || 'this area'}… (large areas can take a minute)`);
+  const b = await fetchBoundaryParts(type, id);
+  addRegion(b.parts, { name: name || b.name });
+  linkStatus(b.unclosed ? `Added. ${b.unclosed} piece(s) of the OpenStreetMap outline did not connect and were left out.` : '');
+}
+
+function renderBoundaryList() {
+  const info = S.linkInfo;
+  $('boundaryFor').textContent =
+    `${info.name ? `“${info.name}” · ` : ''}areas containing ${info.lat.toFixed(5)}, ${info.lng.toFixed(5)}`;
+  $('boundaryList').replaceChildren(...S.boundaryOptions.map((o, i) => {
+    const radio = el('input', { type: 'radio', name: 'boundaryPick', value: String(i), checked: i === 0 });
+    const names = el('span', { className: 'pick-name' }, [
+      el('span', { textContent: o.name }),
+      ...(o.local && o.local !== o.name ? [el('small', { className: 'sub', textContent: o.local })] : []),
+    ]);
+    const right = el('small', {}, [o.label, ...(o.score === 3 ? [el('br'), el('span', { className: 'match', textContent: 'matches link' })] : [])]);
+    return el('label', { className: 'country' }, [radio, names, right]);
+  }));
+}
+
+$('linkForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!S.map) return showKeyOverlay();
+  let info;
+  try { info = parseMapsLink($('placeLink').value); } catch (err) { return toast(err.message, 'error'); }
+  $('btnLink').disabled = true;
+  try {
+    if (info.osm) {
+      await addOutline(info.osm.type, info.osm.id);
+      $('placeLink').value = '';
+      return;
+    }
+    linkStatus('Finding the areas at this place…');
+    const opts = (await lookupBoundaries(info.lat, info.lng, info.name)).map((c) => ({ ...c, kind: 'osm' }));
+    if (info.zoom) {
+      opts.push({ kind: 'view', name: 'Map view from the link', label: `≈ rectangle at zoom ${info.zoom}`, rect: viewRect(info.lat, info.lng, info.zoom), score: 0 });
+    }
+    if (!opts.length) throw new Error('no areas found at this location');
+    S.linkInfo = info;
+    S.boundaryOptions = opts;
+    renderBoundaryList();
+    linkStatus('');
+    $('boundaryDialog').returnValue = '';
+    $('boundaryDialog').showModal();
+  } catch (err) {
+    linkStatus('');
+    toast(`Couldn't use this link: ${err.message}`, 'error');
+  } finally {
+    $('btnLink').disabled = false;
+  }
+});
+
+$('boundaryDialog').addEventListener('close', async () => {
+  if ($('boundaryDialog').returnValue !== 'add') return;
+  const o = S.boundaryOptions?.[Number(document.querySelector('input[name="boundaryPick"]:checked')?.value ?? -1)];
+  if (!o) return;
+  $('btnLink').disabled = true;
+  try {
+    if (o.kind === 'view') {
+      addRegion([[o.rect]], { name: S.linkInfo.name ? `${S.linkInfo.name.split(',')[0]} (view)` : 'Linked view' });
+      linkStatus('');
+    } else {
+      await addOutline(o.type, o.id, o.name);
+    }
+    $('placeLink').value = '';
+  } catch (err) {
+    linkStatus('');
+    toast(`Couldn't add the outline: ${err.message}`, 'error');
+  } finally {
+    $('btnLink').disabled = false;
+  }
 });
 
 /* ================================================================== drawing */
