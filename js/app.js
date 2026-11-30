@@ -8,7 +8,7 @@ import { MODES, makeCandidateSource, runGenerator } from './generator.js';
 import { createStreetView } from './streetview.js';
 import { makeDateFilter } from './dates.js';
 import { toMapJSON, parseMapJSON, downloadText } from './export.js';
-import { parseMapsLink, lookupBoundaries, fetchBoundaryParts, viewRect } from './boundary.js';
+import { parseMapsLink, lookupBoundaries, findNamedNearby, fetchBoundaryParts, viewRect } from './boundary.js';
 import { createPinLayer } from './pin-layer.js';
 import { openTileCache } from './tile-cache.js';
 import { loadGoogleMaps } from './maps-loader.js';
@@ -479,15 +479,26 @@ async function addOutline(type, id, name) {
 
 function renderBoundaryList() {
   const info = S.linkInfo;
+  const place = info.name ? info.name.split(',')[0].trim() : null;
+  // Only pre-select when an area really is the place the link names. Otherwise the user must
+  // choose: silently picking the smallest *containing* area gave a whole district for a subdistrict.
+  const matched = !place || S.boundaryOptions.some((o) => o.score >= 2);
   $('boundaryFor').textContent =
-    `${info.name ? `“${info.name}” · ` : ''}areas containing ${info.lat.toFixed(5)}, ${info.lng.toFixed(5)}`;
+    `${info.name ? `“${info.name}” · ` : ''}areas at ${info.lat.toFixed(5)}, ${info.lng.toFixed(5)}`;
+  $('boundaryNote').hidden = matched;
+  $('boundaryNote').textContent = matched ? '' :
+    `OpenStreetMap has no outline named “${place}” here (it may not be mapped yet). ` +
+    'The areas below contain the place but are larger. For just this place, use the map view from the link, or draw it with Polygon.';
+  $('boundaryAdd').disabled = !matched;
   $('boundaryList').replaceChildren(...S.boundaryOptions.map((o, i) => {
-    const radio = el('input', { type: 'radio', name: 'boundaryPick', value: String(i), checked: i === 0 });
+    const radio = el('input', { type: 'radio', name: 'boundaryPick', value: String(i), checked: matched && i === 0 });
+    radio.onchange = () => { $('boundaryAdd').disabled = false; };
     const names = el('span', { className: 'pick-name' }, [
       el('span', { textContent: o.name }),
       ...(o.local && o.local !== o.name ? [el('small', { className: 'sub', textContent: o.local })] : []),
     ]);
-    const right = el('small', {}, [o.label, ...(o.score === 3 ? [el('br'), el('span', { className: 'match', textContent: 'matches link' })] : [])]);
+    const where = o.kind === 'osm' && !o.contains && o.distKm != null ? ` · ${o.distKm.toFixed(1)} km from the pin` : '';
+    const right = el('small', {}, [o.label + where, ...(o.score >= 2 ? [el('br'), el('span', { className: 'match', textContent: 'matches link' })] : [])]);
     return el('label', { className: 'country' }, [radio, names, right]);
   }));
 }
@@ -505,9 +516,22 @@ $('linkForm').addEventListener('submit', async (e) => {
       return;
     }
     linkStatus('Finding the areas at this place…');
-    const opts = (await lookupBoundaries(info.lat, info.lng, info.name)).map((c) => ({ ...c, kind: 'osm' }));
-    if (info.zoom) {
-      opts.push({ kind: 'view', name: 'Map view from the link', label: `≈ rectangle at zoom ${info.zoom}`, rect: viewRect(info.lat, info.lng, info.zoom), score: 0 });
+    let opts = (await lookupBoundaries(info.lat, info.lng, info.name)).map((c) => ({ ...c, kind: 'osm' }));
+    if (info.name && !opts.some((o) => o.score >= 2)) {
+      // OSM's outline of the place may not contain Google's pin: look for the name nearby.
+      linkStatus(`No area named “${info.name.split(',')[0].trim()}” contains the pin — searching nearby…`);
+      const have = new Set(opts.map((o) => `${o.type}/${o.id}`));
+      const near = await findNamedNearby(info.lat, info.lng, info.name).catch(() => []);
+      opts = [...near.filter((o) => o.score >= 2 && !have.has(`${o.type}/${o.id}`)).map((c) => ({ ...c, kind: 'osm' })), ...opts];
+    }
+    if (info.view) {
+      // Google fits its view to the place's outline, so this rectangle approximates the place.
+      // Sized to this window, on the guess that the link was copied on this screen.
+      const v = info.view;
+      opts.push({
+        kind: 'view', name: 'Map view from the link', label: `≈ what the link showed (zoom ${v.zoom})`, score: 0,
+        rect: viewRect(v.lat, v.lng, v.zoom, Math.max(600, window.innerWidth), Math.max(400, window.innerHeight)),
+      });
     }
     if (!opts.length) throw new Error('no areas found at this location');
     S.linkInfo = info;

@@ -219,11 +219,12 @@
   <form method="dialog" class="dialog-card">
     <h2>Choose the area</h2>
     <p id="boundaryFor" class="small muted"></p>
+    <p id="boundaryNote" class="small warn" hidden></p>
     <div id="boundaryList" class="country-list"></div>
     <p class="small muted">Outlines from OpenStreetMap (Google doesn't publish boundary shapes).</p>
     <div class="btn-row">
       <button type="submit" value="cancel" class="ghost">Cancel</button>
-      <button type="submit" value="add" class="primary">Add region</button>
+      <button type="submit" value="add" id="boundaryAdd" class="primary">Add region</button>
     </div>
   </form>
 </dialog>

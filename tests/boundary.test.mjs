@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseMapsLink, rankBoundaries, nameScore, normalizeName, assembleRings, viewRect, areaLabel,
+  parseMapsLink, rankBoundaries, nameScore, normalizeName, nameRegex, assembleRings, viewRect, areaLabel,
 } from '../js/boundary.js';
 import { Region } from '../js/geo.js';
 
@@ -13,17 +13,19 @@ const LINK =
 test('Google place link: name, pinned location and zoom', () => {
   assert.deepEqual(parseMapsLink(LINK), {
     name: 'Phran Kratai District, Kamphaeng Phet', lat: 16.7399494, lng: 99.5006143, zoom: 11,
+    view: { lat: 16.7150196, lng: 99.3608646, zoom: 11 },
   });
 });
 
 test('other link shapes', () => {
   assert.deepEqual(parseMapsLink('https://www.google.com/maps/@13.7563,100.5018,12z'),
-    { name: null, lat: 13.7563, lng: 100.5018, zoom: 12 });
-  assert.deepEqual(parseMapsLink('https://maps.google.com/?q=16.5,99.4'), { name: null, lat: 16.5, lng: 99.4, zoom: null });
+    { name: null, lat: 13.7563, lng: 100.5018, zoom: 12, view: { lat: 13.7563, lng: 100.5018, zoom: 12 } });
+  assert.deepEqual(parseMapsLink('https://maps.google.com/?q=16.5,99.4'), { name: null, lat: 16.5, lng: 99.4, zoom: null, view: null });
   assert.equal(parseMapsLink('https://www.google.co.th/maps/search/Kamphaeng+Phet/@16.47,99.52,10z').name, 'Kamphaeng Phet');
-  assert.deepEqual(parseMapsLink(' 16.74, 99.5 '), { name: null, lat: 16.74, lng: 99.5, zoom: null });
+  assert.deepEqual(parseMapsLink(' 16.74, 99.5 '), { name: null, lat: 16.74, lng: 99.5, zoom: null, view: null });
   assert.deepEqual(parseMapsLink('https://www.openstreetmap.org/relation/18343166'), { osm: { type: 'relation', id: 18343166 } });
-  assert.deepEqual(parseMapsLink('https://www.openstreetmap.org/#map=12/16.7400/99.5006'), { name: null, lat: 16.74, lng: 99.5006, zoom: 12 });
+  assert.deepEqual(parseMapsLink('https://www.openstreetmap.org/#map=12/16.7400/99.5006'),
+    { name: null, lat: 16.74, lng: 99.5006, zoom: 12, view: { lat: 16.74, lng: 99.5006, zoom: 12 } });
   assert.throws(() => parseMapsLink('https://maps.app.goo.gl/AbCdEf'), /Short links/);
   assert.throws(() => parseMapsLink('https://example.com/x'), /Google Maps or OpenStreetMap/);
   assert.throws(() => parseMapsLink('https://www.google.com/maps/place/Nowhere'), /No location/);
@@ -95,4 +97,49 @@ test('viewRect matches the zoom level', () => {
   const w = r[1][1] - r[0][1];
   assert.ok(Math.abs(w - 0.938) < 0.01, `${w}`); // 1366 px at zoom 11
   assert.ok(r[2][0] > 16.715 && r[0][0] < 16.715);
+});
+
+// The Makham Sung subdistrict has no outline in OpenStreetMap (only a village point), so the
+// areas at its pin are the district, province and country (tags as returned for that pin).
+const MAKHAM_SUNG =
+  'https://www.google.com/maps/place/Makham+Sung,+Mueang+Phitsanulok+District,+Phitsanulok/@16.9318413,100.2388629,14z/' +
+  'data=!3m1!4b1!4m6!3m5!1s0x30dfa200a47cba9b:0x404fb54b009d9c0!8m2!3d16.9310618!4d100.2544044!16s%2Fm%2F03cjx2t?entry=ttu';
+const AT_MAKHAM_SUNG = [
+  { type: 'relation', id: 1, tags: { boundary: 'administrative', admin_level: '6', name: 'อำเภอเมืองพิษณุโลก', 'name:en': 'Mueang Phitsanulok District' } },
+  { type: 'relation', id: 2, tags: { boundary: 'administrative', admin_level: '4', name: 'จังหวัดพิษณุโลก', 'name:en': 'Phitsanulok Province' } },
+  { type: 'relation', id: 3, tags: { boundary: 'administrative', admin_level: '2', name: 'ประเทศไทย', 'name:en': 'Thailand' } },
+];
+
+test('a place OSM has no outline for: nothing "matches", so the page must not pre-pick the district', () => {
+  const info = parseMapsLink(MAKHAM_SUNG);
+  assert.equal(info.name.split(',')[0], 'Makham Sung');
+  assert.deepEqual(info.view, { lat: 16.9318413, lng: 100.2388629, zoom: 14 });
+  const ranked = rankBoundaries(AT_MAKHAM_SUNG, info.name);
+  assert.ok(ranked.every((o) => o.score < 2), JSON.stringify(ranked.map((o) => [o.name, o.score])));
+  // …but if OSM had the subdistrict *near* the pin (borders differ), the nearby result ranks first.
+  const near = { type: 'relation', id: 9, center: { lat: 16.95, lon: 100.27 },
+    tags: { boundary: 'administrative', admin_level: '8', name: 'ตำบลมะขามสูง', 'name:en': 'Makham Sung Subdistrict' } };
+  const withNear = rankBoundaries([...AT_MAKHAM_SUNG, near], info.name, info);
+  assert.equal(withNear[0].id, 9);
+  assert.equal(withNear[0].contains, false);
+  assert.ok(withNear[0].distKm > 2 && withNear[0].distKm < 4, `${withNear[0].distKm}`);
+  assert.equal(withNear[1].contains, true);
+});
+
+test('the view rectangle is centred on the link view, not the pin', () => {
+  const info = parseMapsLink(MAKHAM_SUNG);
+  const r = viewRect(info.view.lat, info.view.lng, info.view.zoom, 1660, 960);
+  const cLng = (r[0][1] + r[1][1]) / 2;
+  assert.ok(Math.abs(cLng - 100.2388629) < 1e-9);
+  assert.ok(r[0][1] < 100.2544044 && r[1][1] > 100.2544044, 'the pin is inside the rectangle');
+});
+
+test('Thai names: admin prefixes ignored, vowel and tone marks kept', () => {
+  assert.equal(normalizeName('ตำบลมะขามสูง'), normalizeName('มะขามสูง'));
+  assert.notEqual(normalizeName('สูง'), normalizeName('สง')); // marks used to be stripped
+  assert.equal(nameScore({ name: 'ตำบลมะขามสูง' }, 'มะขามสูง, อำเภอเมืองพิษณุโลก, พิษณุโลก'), 3);
+  assert.equal(nameScore({ name: 'อำเภอเมืองพิษณุโลก' }, 'มะขามสูง, อำเภอเมืองพิษณุโลก'), 0);
+  assert.equal(nameRegex('Makham Sung, Mueang Phitsanulok District'), 'makham.?sung');
+  assert.equal(nameRegex('ตำบลมะขามสูง'), 'มะขามสูง');
+  assert.equal(nameRegex('Phran Kratai District'), 'phran.?kratai');
 });

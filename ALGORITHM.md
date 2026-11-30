@@ -50,6 +50,14 @@ Google has no API that returns boundary shapes, so the link is used only for **w
    "Tai" (Thailand in some language) does not match "Phran Kra**tai**". The rest follow from
    most to least specific. If the link has a zoom level, a last option adds the
    approximate rectangle that the link showed.
+   If **no** area matches the link's name (OpenStreetMap may simply not have that outline yet,
+   as with many Thai subdistricts), the page first searches for the name within 15 km, in case
+   OSM's border puts Google's pin just outside. If that finds nothing, the chooser says so,
+   pre-selects nothing, and keeps "Add region" disabled until the user picks. It used to
+   silently pick the smallest area *containing* the pin, which turned a subdistrict into its
+   whole district. The fallback rectangle uses the link's view centre (Google fits that view
+   to the place's outline), sized to the current window.
+   Thai names match as well: prefixes like ตำบล/อำเภอ/จังหวัด are ignored, and vowel and tone marks are kept.
 4. **Download the chosen outline** (`relation(id); out geom;`) and **stitch** its pieces:
    pieces are joined end to end in either direction into closed rings, and each hole is
    attached to the smallest outer ring containing it. Pieces that don't close are reported
