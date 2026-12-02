@@ -166,7 +166,7 @@
     </section>
 
     <footer class="small muted">
-      <button type="button" id="btnKey" class="link">Change API key</button>
+      <button type="button" id="btnKey" class="link">Map settings</button>
       <span id="clearRoadsWrap" hidden>· <button type="button" id="btnClearRoads" class="link">Clear saved roads</button></span>
       · Roads © OpenStreetMap contributors · Borders: Natural Earth
       · Thai boundaries: Royal Thai Survey Department / UN OCHA (<a href="https://data.humdata.org/dataset/cod-ab-tha" target="_blank" rel="noopener">CC BY-IGO</a>)
@@ -182,6 +182,11 @@
       <span class="legend" title="Unofficial"><i class="dot unofficial"></i><span id="pinUnofficial">0</span></span>
     </div>
 
+    <div id="viewMode" class="seg" role="group" aria-label="Pin display">
+      <button type="button" data-mode="pins" aria-pressed="true">Pins</button>
+      <button type="button" data-mode="heat" aria-pressed="false">Heatmap</button>
+    </div>
+
     <div id="drawBar" class="drawbar" hidden>
       <span id="drawText"></span>
       <button type="button" id="drawUndo">Undo</button>
@@ -194,7 +199,10 @@
         <h2>Google Maps API key</h2>
         <p class="small">The map and Street View lookups need a key with the <b>Maps JavaScript API</b> enabled.
           It is stored only in this browser.</p>
-        <input type="password" id="keyInput" placeholder="AIza…" autocomplete="off" required>
+        <input type="password" id="keyInput" placeholder="AIza…" autocomplete="off" required aria-label="API key">
+        <label>Map ID (optional — gives a vector map with smooth, fractional zoom)
+          <input type="text" id="mapIdInput" placeholder="e.g. 8e0a97af9386fef" autocomplete="off" spellcheck="false">
+        </label>
         <p id="keyError" class="error small" hidden></p>
         <button type="submit" class="primary">Load map</button>
       </form>

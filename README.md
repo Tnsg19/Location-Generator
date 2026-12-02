@@ -36,6 +36,10 @@ See [ALGORITHM.md](ALGORITHM.md) for how it works and why it is fast.
    - `http://localhost:8080/*` (for running it locally)
 3. Open the page and paste the key. It is stored only in that browser's `localStorage`.
    You can also pass it once as `?key=...`.
+4. Optional: paste a **Map ID** (Google Cloud Console → Map Management, JavaScript type) in the same
+   form for a **vector** map with smooth, fractional zoom. Tilt and rotation stay locked so pins
+   line up. Without a Map ID the page uses the standard raster map. "Map settings" in the footer
+   changes either value.
 
 ## Hosting (GitHub Pages)
 
@@ -78,7 +82,7 @@ js/geo.js           geometry: region index, include/exclude, sampling, duplicate
 js/osm-core.js      Overpass query, junction detection and grouping
 js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
 js/boundary.js      Google Maps / OSM link → area list → stitched outline
-js/pin-layer.js     all pins drawn on one canvas overlay (fast with 10,000+ pins)
+js/pin-layer.js     pins on one canvas overlay: automatic count clusters, heatmap mode
 js/tile-cache.js    OpenStreetMap road tiles saved on this device (IndexedDB, 30 days)
 js/thai.js          official Thai province/district/subdistrict outlines (data/th/)
 js/dates.js         panorama date filter

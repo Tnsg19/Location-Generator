@@ -277,6 +277,21 @@ footer { padding: 0 4px; }
 .dot.unofficial { background: var(--unofficial); }
 body.running .badge strong { color: var(--accent); }
 
+.seg {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  background: var(--panel);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  padding: 3px;
+  gap: 2px;
+  z-index: 2;
+}
+.seg button { border: 0; background: transparent; padding: 6px 12px; font-size: 13px; border-radius: 6px; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
 .drawbar {
   position: absolute;
   bottom: 24px; left: 50%;
@@ -388,4 +403,5 @@ dialog.dialog::backdrop { background: rgba(10, 15, 22, 0.45); }
   #panel { border-right: 0; border-top: 1px solid var(--line); }
   .badge { top: 8px; padding: 6px 12px; }
   .badge strong { font-size: 17px; }
+  .seg { top: 58px; right: auto; left: 10px; } /* under Map/Satellite; never over Google's logo */
 }

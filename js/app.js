@@ -154,6 +154,7 @@ function showKeyOverlay(err) {
   $('keyError').hidden = !err;
   $('keyError').textContent = err || '';
   $('keyInput').value = store.get('apiKey', '');
+  $('mapIdInput').value = store.get('mapId', '');
   $('keyInput').focus();
 }
 
@@ -162,6 +163,7 @@ $('keyForm').addEventListener('submit', (e) => {
   const k = $('keyInput').value.trim();
   if (!k) return;
   store.set('apiKey', k);
+  store.set('mapId', $('mapIdInput').value.trim());
   if (window.google?.maps) location.reload(); // the Maps API can only be loaded once per page
   else { $('keyOverlay').hidden = true; boot(); }
 });
@@ -190,6 +192,19 @@ async function initMap(g) {
   S.g = g;
   S.maps = maps;
   const view = store.get('view', { center: { lat: 20, lng: 0 }, zoom: 2 });
+  // With a Map ID: vector rendering + fractional zoom. Tilt and rotation stay locked —
+  // the pin layer draws a flat, north-up view.
+  const mapId = new URLSearchParams(location.search).get('mapId') || store.get('mapId', '');
+  const vector = mapId ? {
+    mapId,
+    renderingType: g.maps.RenderingType?.VECTOR ?? 'VECTOR',
+    isFractionalZoomEnabled: true,
+    tilt: 0,
+    heading: 0,
+    tiltInteractionEnabled: false,
+    headingInteractionEnabled: false,
+    rotateControl: false,
+  } : {};
   S.map = new maps.Map($('map'), {
     ...view,
     gestureHandling: 'greedy',
@@ -197,6 +212,7 @@ async function initMap(g) {
     fullscreenControl: false,
     streetViewControl: true,
     mapTypeControl: true,
+    ...vector,
   });
   S.sv = createStreetView(sv);
   S.coverage = new sv.StreetViewCoverageLayer();
@@ -204,7 +220,8 @@ async function initMap(g) {
   S.info = new maps.InfoWindow();
 
   // All pins live on one canvas overlay (one marker per pin froze the page at a few thousand pins).
-  S.pinLayer = createPinLayer(g.maps, S.map, { colors: COLOR });
+  S.pinLayer = createPinLayer(g.maps, S.map, { colors: COLOR, mode: store.get('viewMode', 'pins') });
+  setViewMode(store.get('viewMode', 'pins'));
   S.map.addListener('click', (e) => (S.draw ? onDrawClick(e.latLng) : openPinAt(e.latLng)));
   S.map.addListener('mousemove', (e) => S.draw && onDrawMove(e.latLng));
   S.map.addListener('dblclick', () => S.draw?.type === 'poly' && finishPolygon());
@@ -807,9 +824,24 @@ function scheduleBadge() {
   });
 }
 
+function setViewMode(mode) {
+  S.pinLayer?.setMode(mode);
+  store.set('viewMode', mode);
+  for (const b of document.querySelectorAll('#viewMode button')) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+}
+for (const b of document.querySelectorAll('#viewMode button')) b.addEventListener('click', () => setViewMode(b.dataset.mode));
+
 function openPinAt(latLng) {
-  const p = S.pinLayer?.pinAt(latLng);
-  if (!p) return;
+  const hit = S.pinLayer?.hitTest(latLng);
+  if (!hit) return;
+  if (hit.cluster) {
+    // Zoom into the cluster (no further than street level).
+    const { s, w, n, e } = hit.cluster.bounds;
+    S.map.fitBounds(new S.g.maps.LatLngBounds({ lat: s, lng: w }, { lat: n, lng: e }), 60);
+    S.g.maps.event.addListenerOnce(S.map, 'idle', () => { if (S.map.getZoom() > 17) S.map.setZoom(17); });
+    return;
+  }
+  const p = hit.pin;
   const view = button('Street View', '', 'Open this panorama', () => {
     const sv = S.map.getStreetView();
     if (p.panoId) sv.setPano(p.panoId); else sv.setPosition({ lat: p.lat, lng: p.lng });
