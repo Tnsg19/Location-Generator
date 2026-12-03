@@ -190,3 +190,23 @@ test('a remembered split skips the heavy tile next time', async () => {
   assert.equal(queried.length, 0); // second run: split remembered, quarters all saved
   assert.equal(acc.wayCount, 4);
 });
+
+test('tiles are whole grid squares: same area → same tiles, whatever the region shape', async () => {
+  const { tileBBoxes } = await import('../js/osm-core.js');
+  const key = (ts) => ts.map((t) => t.join(',')).sort().join(' ');
+  // a tiny region (≈ 1 km) → exactly its one square, untrimmed
+  const tiny = tileBBoxes(new RegionSet([new Region([[[16.93, 100.25], [16.93, 100.26], [16.94, 100.26], [16.94, 100.25]]])]), 0.25);
+  assert.deepEqual(tiny, [[16.75, 100.25, 17, 100.5]]);
+  // two different shapes over the same area get identical tiles
+  const a = tileBBoxes(new RegionSet([new Region([[[16.1, 99.6], [16.1, 100.4], [16.9, 100.4], [16.9, 99.6]]])]), 0.25);
+  const b = tileBBoxes(new RegionSet([new Region([[[16.05, 99.55], [16.05, 100.45], [16.95, 100.45], [16.95, 99.55]]])]), 0.25);
+  assert.equal(key(a), key(b));
+  // a thin diagonal sliver (no square centre inside it) still gets every square it crosses
+  const sliver = new Region([[[16.0, 99.0], [16.99, 99.99], [16.999, 99.99], [16.009, 99.0]]]);
+  const st = tileBBoxes(new RegionSet([sliver]), 0.25);
+  const rng = (await import('../js/geo.js')).mulberry32(3);
+  for (let i = 0; i < 500; i++) {
+    const p = sliver.randomPoint(rng);
+    assert.ok(st.some(([s, w, n, e]) => p.lat >= s && p.lat <= n && p.lng >= w && p.lng <= e));
+  }
+});

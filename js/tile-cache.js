@@ -2,12 +2,12 @@
 //
 // A downloaded tile is stored in the compact format from osm-core.js (toCompact), keyed by
 // road-type query + tile box. Lookups also accept a saved tile that *contains* the requested
-// one (e.g. a big tile saved by an "all regions" run serves a per-region run). Tiles expire
-// after 30 days so new roads show up. Every failure (private mode, quota, no IndexedDB)
+// one (e.g. a big tile saved by an older version serves today's smaller grid squares).
+// Tiles expire after 90 days so new roads show up. Every failure (private mode, quota, no IndexedDB)
 // just means "not saved" — downloads keep working.
 
 const DB_NAME = 'location-generator-osm';
-const MAX_AGE = 30 * 24 * 3600 * 1000;
+const MAX_AGE = 90 * 24 * 3600 * 1000;
 
 const req = (r) => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 const done = (t) => new Promise((resolve, reject) => { t.oncomplete = () => resolve(); t.onerror = t.onabort = () => reject(t.error); });
@@ -57,6 +57,14 @@ export function openTileCache() {
       const t = d.transaction('meta', 'readwrite');
       t.objectStore('meta').put({ key: keyOf(regex, bbox), regex, bbox, savedAt: Date.now(), split: true, bytes: 0 });
       await done(t);
+    },
+
+    /** How many of `tiles` still need downloading (no fresh saved tile contains them). */
+    async missing(regex, tiles) {
+      const d = await db();
+      const metas = (await req(d.transaction('meta').objectStore('meta').index('regex').getAll(regex)))
+        .filter((m) => !m.split && fresh(m));
+      return tiles.filter((t) => !metas.some((m) => contains(m.bbox, t))).length;
     },
 
     async stats() {

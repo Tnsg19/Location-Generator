@@ -123,43 +123,53 @@ export function buildQuery([s, w, n, e], regex, { timeout = 180, withTags = fals
 }
 
 /**
- * Split the regions into tiles on a global grid (so overlapping regions share tiles),
- * keeping only tiles that actually touch a region. Big regions → many small queries
- * instead of one query that the Overpass server would time out on.
+ * Road-data tiles: whole squares of a fixed global grid (tileDeg°) that touch an include
+ * region. Tiles are never trimmed to a region, so the same area always maps to the same
+ * tiles — whatever regions are drawn or combined — and tiles saved on this device are
+ * reused by every later region that touches them.
+ * A square touches a region when its centre is inside, or a region edge passes through its
+ * interior (so small or thin regions, and narrow parts of big ones, still get their tiles).
+ * A border lying exactly on a grid line doesn't pull in the empty square on the other side.
  */
 export function tileBBoxes(regionSet, tileDeg) {
-  const seen = new Map();
+  const cells = new Set();
   for (const r of regionSet.regions) {
     const { s, w, n, e } = r.bbox;
-    for (let a = Math.floor(s / tileDeg); a * tileDeg < n; a++) {
-      for (let b = Math.floor(w / tileDeg); b * tileDeg < e; b++) {
-        const key = `${a},${b}`;
-        const t = [
-          Math.max(a * tileDeg, s), Math.max(b * tileDeg, w),
-          Math.min((a + 1) * tileDeg, n), Math.min((b + 1) * tileDeg, e),
-        ];
-        if (!tileTouches(t, r)) continue;
-        // Another region already uses this grid square: widen the tile to cover both
-        // (keeping the first region's piece only left part of the second region undownloaded).
-        const old = seen.get(key);
-        seen.set(key, old
-          ? [Math.min(old[0], t[0]), Math.min(old[1], t[1]), Math.max(old[2], t[2]), Math.max(old[3], t[3])]
-          : t);
+    const a0 = Math.floor(s / tileDeg), a1 = Math.ceil(n / tileDeg) - 1;
+    const b0 = Math.floor(w / tileDeg), b1 = Math.ceil(e / tileDeg) - 1;
+    for (let a = a0; a <= a1; a++) {
+      for (let b = b0; b <= b1; b++) {
+        if (r.contains((a + 0.5) * tileDeg, (b + 0.5) * tileDeg)) cells.add(`${a},${b}`);
+      }
+    }
+    // Squares crossed by an edge: rasterise each edge row by row over the grid.
+    for (const ring of r.rings) {
+      const len = ring.length;
+      for (let i = 0, j = len - 2; i < len; j = i, i += 2) {
+        const la1 = ring[j], lo1 = ring[j + 1], la2 = ring[i], lo2 = ring[i + 1];
+        const laMin = Math.min(la1, la2), laMax = Math.max(la1, la2);
+        // Half-open ranges: floor(min) … ceil(max) − 1 touches only squares whose inside the edge crosses.
+        for (let a = Math.floor(laMin / tileDeg); a <= Math.max(Math.floor(laMin / tileDeg), Math.ceil(laMax / tileDeg) - 1); a++) {
+          if (la1 === la2 && Number.isInteger(la1 / tileDeg)) break; // lies on a grid line
+          let loA, loB;
+          if (la1 === la2) {
+            loA = Math.min(lo1, lo2); loB = Math.max(lo1, lo2);
+          } else {
+            const y0 = Math.max(laMin, a * tileDeg), y1 = Math.min(laMax, (a + 1) * tileDeg);
+            const x0 = lo1 + ((y0 - la1) * (lo2 - lo1)) / (la2 - la1);
+            const x1 = lo1 + ((y1 - la1) * (lo2 - lo1)) / (la2 - la1);
+            loA = Math.min(x0, x1); loB = Math.max(x0, x1);
+          }
+          if (loA === loB && Number.isInteger(loA / tileDeg)) continue; // lies on a grid line
+          for (let b = Math.floor(loA / tileDeg); b <= Math.max(Math.floor(loA / tileDeg), Math.ceil(loB / tileDeg) - 1); b++) cells.add(`${a},${b}`);
+        }
       }
     }
   }
-  return [...seen.values()];
-}
-
-function tileTouches([s, w, n, e], region) {
-  // Cheap test: 5×5 probe grid inside the tile, or any polygon vertex inside the tile.
-  for (let i = 0; i <= 4; i++)
-    for (let j = 0; j <= 4; j++)
-      if (region.contains(s + ((n - s) * i) / 4, w + ((e - w) * j) / 4)) return true;
-  for (const ring of region.rings)
-    for (let k = 0; k < ring.length; k += 2)
-      if (ring[k] >= s && ring[k] <= n && ring[k + 1] >= w && ring[k + 1] <= e) return true;
-  return false;
+  return [...cells].map((k) => {
+    const [a, b] = k.split(',').map(Number);
+    return [a * tileDeg, b * tileDeg, (a + 1) * tileDeg, (b + 1) * tileDeg];
+  });
 }
 
 class F64Buf {

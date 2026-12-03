@@ -178,7 +178,7 @@ The only slow step is the network call to Street View (about 100–300 ms each).
 | Junction grouping: one pass to count node degrees, then union-find with path compression | `OsmAccumulator` | ~linear in road nodes |
 | Lazy Fisher–Yates shuffle (no repeats, no full shuffle up front) | `shuffledIndices` | O(1) per draw |
 | OSM download, JSON parsing and grouping in a **long-lived Web Worker** that keeps the last 3 downloads | `osm-worker.js` | UI never freezes; changing only the grouping settings needs no new download |
-| **Road tiles saved on this device** (IndexedDB, 30 days). Stored compactly: node id + coordinates as integers of 1e-7°, 16 bytes per point, 4.7× smaller than Overpass JSON and ~9× faster to load. A saved tile that contains the requested one is reused, and each tile is saved as soon as it arrives | `tile-cache.js`, `osm-core.js` | re-running an area needs **no** server at all; a failed download resumes where it stopped |
+| **Road tiles on a fixed grid, saved on this device** (IndexedDB, 90 days). Tiles are whole squares of a global grid (0.25° ≈ 27 km for roads, 3° for highways). They are never trimmed to a region, so any later region touching the same squares reuses them, however regions are drawn or combined. A square counts when its centre is inside a region or a region edge crosses its interior. **Download roads** saves them ahead of time. Stored compactly: node id + coordinates as integers of 1e-7°, 16 bytes per point, 4.7× smaller than Overpass JSON and ~9× faster to load. A saved tile that contains the requested one is reused, and each tile is saved as soon as it arrives | `tile-cache.js`, `osm-core.js` | re-running an area needs **no** server at all; a failed download resumes where it stopped |
 | Overpass `out skel geom qt` (tags only for roundabouts and one-way roads, so road and intersection modes share tiles). 5 lanes: 2 on each of the first two servers, 1 on the third. Backoff on 429/5xx. Idle timeout of 90 s with no data: a big tile that keeps streaming is never cut off. A tile that is too heavy (server says `runtime error`, or two timeouts) is retried as 4 smaller tiles, and that split is remembered | `osm-core.js` | smallest payload; overloaded servers don't sink the download; partial data is never mistaken for complete |
 | **All pins on one `<canvas>` overlay, with automatic clusters**. Each pin keeps two pre-computed Web Mercator numbers. Every frame, visible pins are counted into a grid of ~44 px cells, fixed in map space per whole zoom level so groups don't jump while panning or during fractional zoom. A cell with 3+ pins is drawn as one circle with its count; neighbouring circles that would overlap are merged; clicking a circle zooms into it. Other pins are drawn as dots | `pin-layer.js` | Draws stay bounded (≤ ~2 per cell) however many pins exist: 6–10 ms per full redraw from 10,000 to 300,000 pins on screen, against 31–946 ms for plain dots. With one Google marker per pin, the tab had crashed at 5,000 |
 | **Heatmap mode**: pins counted into a 4 px grid, blurred (two box-blur passes ≈ gaussian), coloured through a lookup table, drawn as one image | `pin-layer.js` | constant ~8 ms per redraw regardless of pin count |
@@ -193,7 +193,8 @@ In **Auto** (the default), regions up to a size **you set** use OSM, and larger 
 The default limit is 20,000 km². You can also force either source.
 
 Highway mode stays practical at country scale because only motorway and trunk roads are
-downloaded, in 3° tiles. Before downloading more than 40 tiles, the page asks for confirmation.
+downloaded, in 3° tiles. Before downloading more than 60 tiles that aren't saved yet, the page asks
+for confirmation; tiles already saved on the device don't count.
 
 ## Known biases and limits
 

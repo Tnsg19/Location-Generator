@@ -18,8 +18,9 @@ import { loadGoogleMaps } from './maps-loader.js';
 
 const COUNTRY_URL =
   'https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@v5.1.2/geojson/ne_50m_admin_0_countries.geojson';
-const TILE_DEG = { roads: 0.5, intersections: 0.5, highways: 3 };
-const TILE_WARN = 40;
+// Road-data tiles: fixed grid squares (~27 km for roads), saved on the device and reused.
+const TILE_DEG = { roads: 0.25, intersections: 0.25, highways: 3 };
+const TILE_WARN = 60; // ask before downloading more than this many tiles that aren't saved yet
 const COLOR = {
   include: '#0d9488', exclude: '#dc2626', disabled: '#94a3b8', official: '#2563eb', unofficial: '#ea580c',
 };
@@ -129,6 +130,7 @@ function updateUI() {
   const src = effectiveRoadSource(mode, $('roadSource').value, rs, numOf('osmMaxKm2', 20000));
   if (mode === 'road' && src === 'snap') $('roadTypesRow').hidden = true; // road types only matter for OSM
   $('radius').placeholder = `auto (${defaultRadius(mode, src)} m)`;
+  $('btnPrefetch').hidden = !MODES[mode].osm || src === 'snap';
   const per = $('distribution').value === 'per-region';
   $('targetLabel').textContent = per ? 'Pins per region (default)' : 'Pins to generate';
   document.body.classList.toggle('per-region', per);
@@ -900,10 +902,13 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
   if (S.osmCache.has(key)) return S.osmCache.get(key);
 
   const tileDeg = TILE_DEG[kind];
-  const nTiles = tileBBoxes(rs, tileDeg).length;
-  if (!S.downloaded.has(dataKey) && nTiles > TILE_WARN) {
+  const tiles = tileBBoxes(rs, tileDeg);
+  const nTiles = tiles.length;
+  const toFetch = S.downloaded.has(dataKey) ? 0 : await tileCache?.missing(regex, tiles).catch(() => nTiles) ?? nTiles;
+  if (toFetch > TILE_WARN) {
     const tip = mode === 'road' ? '\n\nTip: "Coverage snap" road data needs no download.' : '';
-    if (!confirm(`${prefix}this region needs up to ${nTiles} OpenStreetMap requests and may take several minutes (tiles saved on this device load instantly). Continue?${tip}`)) {
+    const saved = nTiles - toFetch ? ` (${nTiles - toFetch} more are already saved on this device)` : '';
+    if (!confirm(`${prefix}${toFetch} road tiles need downloading from OpenStreetMap${saved}. This can take several minutes, but only once: they're saved for 90 days. Continue?${tip}`)) {
       throw new DOMException('Aborted', 'AbortError');
     }
   }
@@ -933,6 +938,8 @@ async function getOsmData(rs, sig, mode, cfg, signal, prefix) {
   }
   S.downloaded.add(dataKey);
   updateSavedRoads();
+  // Ask the browser to keep saved roads even when disk space runs low (it may decide itself).
+  if (!S.askedPersist) { S.askedPersist = true; navigator.storage?.persist?.().catch(() => {}); }
   const st = res.stats;
   const out = {
     sampler: res.segments.length ? new LineSampler(res.segments, res.cum) : null,
@@ -1087,13 +1094,43 @@ function renderStats(s, progress) {
 
 function setRunning(on) {
   $('btnGenerate').disabled = on;
+  $('btnPrefetch').disabled = on;
   $('btnStop').disabled = !on;
   document.body.classList.toggle('running', on);
 }
 
 const setStatus = (t) => { $('status').textContent = t; };
 
+/** Download and save the road data for the current regions now, without generating. */
+async function downloadRoadsOnly() {
+  if (S.run) return;
+  if (!S.map) return showKeyOverlay();
+  const cfg = readSettings();
+  const m = MODES[cfg.mode];
+  const incs = includeRegions();
+  if (!incs.length) return toast(S.regions.length ? 'Turn on at least one include region.' : 'Draw, pick or import a region first.', 'error');
+  const set = fullSet();
+  if (!m.osm || effectiveRoadSource(cfg.mode, cfg.roadSource, set.rs, cfg.osmMaxKm2) === 'snap') {
+    return toast('This mode uses no road data — nothing to download.', 'error');
+  }
+  if (cfg.mode !== 'highway' && !cfg.roadClasses.length) return toast('Select at least one road type.', 'error');
+  const ctrl = new AbortController();
+  S.run = ctrl;
+  setRunning(true);
+  try {
+    const osm = await getOsmData(set.rs, set.sig, cfg.mode, cfg, ctrl.signal, '');
+    setStatus(`Road data saved on this device (${osm.note}). Generating in these regions needs no download for 90 days.`);
+  } catch (err) {
+    if (err.name === 'AbortError') setStatus('Stopped. Tiles downloaded so far are saved.');
+    else { setStatus(err.message); toast(err.message, 'error'); }
+  } finally {
+    S.run = null;
+    setRunning(false);
+  }
+}
+
 $('btnGenerate').onclick = generate;
+$('btnPrefetch').onclick = downloadRoadsOnly;
 $('btnStop').onclick = () => S.run?.abort();
 
 /* =================================================================== export */

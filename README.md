@@ -64,7 +64,8 @@ npm start            # or: python3 -m http.server 8080
 - **OpenStreetMap via Overpass API.** Provides roads and junctions for the road, intersection and
   highway modes. © OpenStreetMap contributors (ODbL). The public Overpass servers are shared,
   so very large downloads may be slow or rate-limited. Downloaded tiles are saved in the browser
-  for 30 days, so an area is downloaded once. "Clear saved roads" in the footer removes them.
+  for 90 days, so an area is downloaded once. **Download roads** (next to Generate) fetches them
+  ahead of time without generating. "Clear saved roads" in the footer removes them.
 - **Natural Earth** 1:50m country borders (public domain), loaded from jsDelivr when the country picker opens.
 - **Thailand – Subnational Administrative Boundaries** (Royal Thai Survey Department / UN OCHA, HDX),
   CC BY-IGO 3.0: province, district and subdistrict outlines in [`data/th/`](data/th/README.md), simplified
@@ -83,7 +84,7 @@ js/osm-core.js      Overpass query, junction detection and grouping
 js/osm-worker.js    Web Worker wrapper for the OSM download (keeps recent downloads)
 js/boundary.js      Google Maps / OSM link → area list → stitched outline
 js/pin-layer.js     pins on one canvas overlay: automatic count clusters, heatmap mode
-js/tile-cache.js    OpenStreetMap road tiles saved on this device (IndexedDB, 30 days)
+js/tile-cache.js    OpenStreetMap road tiles saved on this device (IndexedDB, 90 days)
 js/thai.js          official Thai province/district/subdistrict outlines (data/th/)
 js/dates.js         panorama date filter
 js/streetview.js    getPanorama wrapper, official/unofficial check, older-imagery list
